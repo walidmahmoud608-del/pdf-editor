@@ -21,6 +21,8 @@ with the edited copy side by side. Files never leave the machine.
   (Chrome / Edge).
 - **Style part of a text**: select a word or a line inside a text (on the page or in the side panel) and change
   only its font, size, colour, bold or italic (`Ctrl+B` / `Ctrl+I` while typing). Each part is saved in its own font.
+- **Smart guides**: while dragging, a magenta line shows when an item sits on the same line (baseline) or the same
+  edge / centre as another item, or the page centre, and it snaps there. Hold `Ctrl` to move freely.
 - **Format brush**: pick a text's style (font, size, colour, bold, italic) and click other texts to apply it,
   in the same file or another one. New text continues in the last style used.
 - **Several PDFs at once** in tabs. `Ctrl+C` / `Ctrl+V` copies any text, image or shape from one file to another.

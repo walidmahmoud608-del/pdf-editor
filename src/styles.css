@@ -951,3 +951,24 @@ code {
   font-weight: 600;
   unicode-bidi: plaintext;
 }
+
+/* ---------- smart guides ---------- */
+.guide {
+  position: absolute;
+  pointer-events: none;
+  z-index: 6;
+  background: #ff2bd6;
+}
+.guide.v {
+  width: 1px;
+  margin-left: -0.5px;
+}
+.guide.h {
+  height: 1px;
+  margin-top: -0.5px;
+}
+.guide.h.baseline {
+  /* The text's line: a little stronger, like Photoshop's baseline guide. */
+  height: 1.5px;
+  box-shadow: 0 0 0 0.5px rgba(255, 43, 214, 0.35);
+}

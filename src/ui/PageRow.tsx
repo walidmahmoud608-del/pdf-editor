@@ -16,6 +16,7 @@ import {
 import { cssFont, drawText, layoutText, rangeRects } from "../editor/text.ts";
 import { ensureFont, variantOf } from "../editor/fonts.ts";
 import { baseStyle, editText, styleAt, styleKey, styleRange, styleRuns } from "../editor/rich.ts";
+import { snap, type Guide, type GuideItem } from "../editor/guides.ts";
 import { sampleBackground } from "../editor/sample.ts";
 
 export type Tool = "select" | "text" | "erase" | "shape" | "brush" | "area";
@@ -191,10 +192,21 @@ function OriginalPane(p: Props & { url?: string; w: number; h: number }) {
 /* ------------------------------------------------------------------ */
 
 type Drag =
-  | { mode: "move"; id: string; sx: number; sy: number; before: Obj[]; base: Obj; moved: boolean }
+  | { mode: "move"; id: string; sx: number; sy: number; before: Obj[]; base: Obj; moved: boolean; me: GuideItem; others: GuideItem[] }
   | { mode: "resize"; id: string; corner: string; sx: number; sy: number; before: Obj[]; base: Obj; free: boolean }
   | { mode: "draw"; id: string; sx: number; sy: number; before: Obj[]; kind: "erase" | "shape" }
   | { mode: "area"; sx: number; sy: number };
+
+/** What an item offers the smart guides: its box, and the baseline of each line for text. */
+function guideItem(o: Obj | SourceItem): GuideItem {
+  if (o.kind === "text" && "anchor" in o && "lineHeight" in o) {
+    const l = layoutText(o);
+    return { bbox: l.bbox, baselines: l.lines.map((x) => x.baseline) };
+  }
+  if (o.kind === "text") return { bbox: o.bbox, baselines: [o.baseline] };
+  if ("bbox" in o) return { bbox: o.bbox, baselines: [] };
+  return { bbox: objBounds(o), baselines: [] };
+}
 
 function translate(o: Obj, dx: number, dy: number): Obj {
   if (o.kind === "text") return { ...o, x: o.x + dx, baseline: o.baseline + dy };
@@ -218,6 +230,7 @@ function EditPane(
   // Pointer capture retargets dblclick to the sheet, so remember what was pressed.
   const lastHitId = useRef<string | null>(null);
   const [area, setArea] = useState<Rect | null>(null);
+  const [guides, setGuides] = useState<Guide[]>([]);
   const byId = new Map(objects.map((o) => [o.id, o]));
 
   const toPt = (e: { clientX: number; clientY: number }) => {
@@ -267,7 +280,12 @@ function EditPane(
         return;
       }
       ctx.select(id);
-      drag.current = { mode: "move", id, sx: x, sy: y, before, base, moved: false };
+      // Everything else on the page the dragged item can line up with.
+      const others: GuideItem[] = [
+        ...(sources ?? []).filter((s) => s.id !== id && !byId.has(s.id)).map(guideItem),
+        ...objects.filter((o) => o.id !== id && o.kind !== "erase" && !("deleted" in o && o.deleted)).map(guideItem),
+      ];
+      drag.current = { mode: "move", id, sx: x, sy: y, before, base, moved: false, me: guideItem(base), others };
     } else if (p.tool === "text") {
       // New text continues in the style last used (or picked with the brush).
       const o = ctx.newText(info.index, x, y, "");
@@ -302,7 +320,10 @@ function EditPane(
     if (d.mode === "move") {
       if (!d.moved && Math.hypot(dx * zoom, dy * zoom) < 3) return;
       d.moved = true;
-      ctx.update((objs) => upsert(objs, translate(d.base, dx, dy)), false);
+      // Smart guides: snap to lines and edges of other items; hold Ctrl to move freely.
+      const r = e.ctrlKey || e.metaKey ? { dx, dy, guides: [] } : snap(d.me, dx, dy, d.others, info, 5 / zoom);
+      setGuides(r.guides);
+      ctx.update((objs) => upsert(objs, translate(d.base, r.dx, r.dy)), false);
     } else if (d.mode === "draw") {
       const r: Rect = [Math.min(d.sx, x), Math.min(d.sy, y), Math.max(d.sx, x), Math.max(d.sy, y)];
       ctx.update((objs) => objs.map((o) => (o.id === d.id ? ({ ...o, rect: r } as Obj) : o)), false);
@@ -328,6 +349,7 @@ function EditPane(
         ctx.setTool("select");
       }
     } else if (d.mode === "move") {
+      setGuides([]);
       if (d.moved) ctx.checkpoint(d.before);
     } else if (d.mode === "resize") {
       ctx.checkpoint(d.before);
@@ -413,6 +435,13 @@ function EditPane(
 
       {selectedVisible && selected && <Selection o={selected} zoom={zoom} />}
       {area && <div className="area-sel" style={rectStyle(area, zoom)} />}
+      {guides.map((g, i) =>
+        g.axis === "x" ? (
+          <div key={"g" + i} className="guide v" style={{ left: g.at * zoom, top: g.from * zoom, height: (g.to - g.from) * zoom }} />
+        ) : (
+          <div key={"g" + i} className={"guide h" + (g.baseline ? " baseline" : "")} style={{ top: g.at * zoom, left: g.from * zoom, width: (g.to - g.from) * zoom }} />
+        ),
+      )}
       {!editing &&
         textSelObj &&
         rangeRects(textSelObj, p.textSel!.start, p.textSel!.end).map((r, i) => <div key={"r" + i} className="text-range" style={rectStyle(r, zoom)} />)}
