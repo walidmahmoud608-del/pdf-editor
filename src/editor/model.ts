@@ -12,7 +12,9 @@ import {
   type RGB,
   type SourceItem,
   type TextItem,
+  type TextOp,
 } from "../engine/types.ts";
+import { getFont, STANDARD_14 } from "./fonts.ts";
 import { hasRtl, layoutText, rasterizeText } from "./text.ts";
 
 export interface TextObj {
@@ -28,6 +30,8 @@ export interface TextObj {
   text: string;
   size: number;
   color: RGB;
+  /** Font from the registry (a PDF's embedded font or an installed font); else the generic family. */
+  font?: string;
   family: FontFamily;
   bold: boolean;
   italic: boolean;
@@ -69,7 +73,19 @@ export interface ShapeObj {
   opacity: number;
 }
 
-export type Obj = TextObj | ImageObj | EraseObj | ShapeObj;
+/** An area copied from a page of an open PDF, kept as vector content. */
+export interface RegionObj {
+  kind: "region";
+  id: string;
+  page: number;
+  rect: Rect;
+  src: { docId: string; docTitle: string; page: number; rect: Rect };
+  /** Preview picture of the area. */
+  url: string | null;
+  opacity: number;
+}
+
+export type Obj = TextObj | ImageObj | EraseObj | ShapeObj | RegionObj;
 
 let counter = 0;
 export const newId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${(counter++).toString(36)}`;
@@ -87,6 +103,7 @@ export function textFromSource(s: TextItem): TextObj {
     text: s.text,
     size: s.size,
     color: s.color,
+    font: getFont(s.fontName) ? s.fontName : undefined,
     family: s.family,
     bold: s.bold,
     italic: s.italic,
@@ -118,7 +135,7 @@ const sameColor = (a: RGB, b: RGB) => near(a[0], b[0]) && near(a[1], b[1]) && ne
 
 /** True when an object differs from the original content it stands for (or is new). */
 export function isChanged(o: Obj, sources: Map<string, SourceItem>): boolean {
-  if (o.kind === "erase" || o.kind === "shape") return true;
+  if (o.kind === "erase" || o.kind === "shape" || o.kind === "region") return true;
   if (!o.sourceId) return !o.deleted;
   const s = sources.get(o.sourceId);
   if (!s) return true;
@@ -132,6 +149,7 @@ export function isChanged(o: Obj, sources: Map<string, SourceItem>): boolean {
       near(o.size, b.size) &&
       sameColor(o.color, b.color) &&
       o.family === b.family &&
+      (o.font ?? "") === (b.font ?? "") &&
       o.bold === b.bold &&
       o.italic === b.italic &&
       o.opacity === 1 &&
@@ -150,6 +168,28 @@ export function objBounds(o: Obj): Rect {
   return o.rect;
 }
 
+export function moveObj(o: Obj, dx: number, dy: number): Obj {
+  if (o.kind === "text") return { ...o, x: o.x + dx, baseline: o.baseline + dy };
+  return { ...o, rect: [o.rect[0] + dx, o.rect[1] + dy, o.rect[2] + dx, o.rect[3] + dy] } as Obj;
+}
+
+/* ---------------- text style (the brush) ---------------- */
+
+export type TextStyle = Pick<TextObj, "font" | "family" | "bold" | "italic" | "size" | "color">;
+
+export const styleOf = (o: TextObj): TextStyle => ({
+  font: o.font,
+  family: o.family,
+  bold: o.bold,
+  italic: o.italic,
+  size: o.size,
+  color: o.color,
+});
+
+export const applyStyle = (o: TextObj, s: TextStyle): TextObj => ({ ...o, ...s, deleted: false });
+
+/* ---------------- building the edits ---------------- */
+
 /** Only the removals: what the edited preview needs underneath the live objects. */
 export function buildRemovals(page: number, objs: Obj[], sources: Map<string, SourceItem>): PageEdits {
   const e = emptyPageEdits(page);
@@ -165,6 +205,44 @@ export function buildRemovals(page: number, objs: Obj[], sources: Map<string, So
   return e;
 }
 
+/** Will this text be saved as real (selectable) text, or as a high-resolution picture? */
+export function savesAsVectorText(o: TextObj): "builtin" | "font" | "picture" {
+  const plain = isPlainAscii(o.text.replace(/\n/g, " ")) && !hasRtl(o.text);
+  if (!plain) return "picture";
+  const f = getFont(o.font);
+  if (!f) return "builtin";
+  // A font the PDF names without embedding it: the standard ones are the built-in fonts;
+  // any other is only on screen, so it is saved as a picture to keep its look.
+  if (!f.embedded) return STANDARD_14.test(f.name) ? "builtin" : "picture";
+  // The font file draws its own weight and slant; a synthesized bold/italic needs a picture.
+  if (f.bold !== o.bold || f.italic !== o.italic) return "picture";
+  return "font";
+}
+
+async function textOp(o: TextObj): Promise<TextOp | { type: "image"; rect: Rect; data: Uint8Array; opacity: number }> {
+  const layout = layoutText(o);
+  const lines = layout.lines.map((l) => ({ x: l.left, baseline: l.baseline, text: l.text }));
+  const mode = savesAsVectorText(o);
+  const picture = async () => {
+    // Arabic and other scripts: drawn by the browser (correct shaping), embedded at high resolution.
+    const r = await rasterizeText(o, 5);
+    return { rect: r.rect, data: r.png };
+  };
+  if (mode === "builtin") {
+    return { type: "text", lines, size: o.size, color: o.color, opacity: o.opacity, font: { base14: base14For(o.family, o.bold, o.italic) } };
+  }
+  if (mode === "font") {
+    const f = getFont(o.font)!;
+    const files = await f.files();
+    if (files.length) {
+      // Real text in the same font when its file has every letter; otherwise the picture.
+      return { type: "text", lines, size: o.size, color: o.color, opacity: o.opacity, font: { name: f.name, files }, fallback: await picture() };
+    }
+  }
+  const p = await picture();
+  return { type: "image", rect: p.rect, data: p.data, opacity: o.opacity };
+}
+
 /** Removals and new content for one page, ready for export. */
 export async function buildPageEdits(
   page: number,
@@ -178,39 +256,16 @@ export async function buildPageEdits(
   for (const o of mine) if (o.kind === "erase" && o.fill) e.draw.push({ type: "fill", rect: o.rect, color: o.fill });
   for (const o of mine) {
     if (o.kind === "shape") e.draw.push({ type: "fill", rect: o.rect, color: o.fill, opacity: o.opacity });
+    else if (o.kind === "region")
+      e.draw.push({ type: "region", srcDoc: o.src.docId, srcPage: o.src.page, srcRect: o.src.rect, rect: o.rect, opacity: o.opacity });
     else if (o.kind === "image" && !o.deleted) {
       const data = o.data ?? (await loadImage(o));
       e.draw.push({ type: "image", rect: o.rect, data: data.slice(), opacity: o.opacity });
     } else if (o.kind === "text" && !o.deleted && o.text.trim()) {
-      const layout = layoutText(o);
-      if (isPlainAscii(o.text.replace(/\n/g, " ")) && !hasRtl(o.text)) {
-        const font = base14For(o.family, o.bold, o.italic);
-        for (const line of layout.lines) {
-          if (!line.text) continue;
-          e.draw.push({
-            type: "text",
-            x: line.left,
-            baseline: line.baseline,
-            size: o.size,
-            color: o.color,
-            font,
-            text: line.text,
-            opacity: o.opacity,
-          });
-        }
-      } else {
-        // Arabic and other scripts: drawn by the browser (correct shaping), embedded at high resolution.
-        const r = await rasterizeText(o, 5);
-        e.draw.push({ type: "image", rect: r.rect, data: r.png, opacity: o.opacity });
-      }
+      e.draw.push(await textOp(o));
     }
   }
   return e;
-}
-
-/** Will this text be saved as real (selectable) text, or as a high-resolution picture? */
-export function savesAsVectorText(o: TextObj): boolean {
-  return isPlainAscii(o.text.replace(/\n/g, " ")) && !hasRtl(o.text);
 }
 
 export function rgbToHex(c: RGB): string {

@@ -65,18 +65,45 @@ export interface PageEdits {
 
 export type DrawOp =
   | { type: "fill"; rect: Rect; color: RGB; opacity?: number }
-  | {
-      type: "text";
-      /** Left x of the line and its baseline y. */
-      x: number;
-      baseline: number;
-      size: number;
-      color: RGB;
-      font: Base14Font;
-      text: string;
-      opacity?: number;
-    }
-  | { type: "image"; rect: Rect; data: Uint8Array; opacity?: number };
+  | TextOp
+  | { type: "image"; rect: Rect; data: Uint8Array; opacity?: number }
+  | RegionOp;
+
+/** Real (selectable) text. */
+export interface TextOp {
+  type: "text";
+  /** Left x and baseline y of each line. */
+  lines: { x: number; baseline: number; text: string }[];
+  size: number;
+  color: RGB;
+  opacity?: number;
+  /**
+   * The font: a built-in PDF font, or font files (e.g. the subsets of one font
+   * embedded in a PDF) to try in order; the first one that has every glyph wins.
+   */
+  font: { base14: Base14Font } | { name: string; files: Uint8Array[] };
+  /** Drawn instead when none of the font files has every glyph. */
+  fallback?: { rect: Rect; data: Uint8Array };
+}
+
+/** A rectangle of a page of another (or the same) open PDF, copied as vector content. */
+export interface RegionOp {
+  type: "region";
+  srcDoc: string;
+  srcPage: number;
+  srcRect: Rect;
+  rect: Rect;
+  opacity?: number;
+}
+
+/** A font embedded in a PDF. One font is often embedded as several subsets. */
+export interface DocFont {
+  /** Name without the subset tag, e.g. "Arial-BoldMT". */
+  name: string;
+  /** The font files of its subsets (TrueType, OpenType or CFF). */
+  files: Uint8Array[];
+  embedded: boolean;
+}
 
 export type Base14Font =
   | "Helvetica"

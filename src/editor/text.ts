@@ -2,6 +2,7 @@
 // the preview and the saved file all place every line in the same spot.
 import type { FontFamily, Rect } from "../engine/types.ts";
 import type { TextObj } from "./model.ts";
+import { cssFamilies, fontsVersion } from "./fonts.ts";
 
 const RTL = /[֐-ࣿיִ-﷿ﹰ-ﻼ]/;
 export const hasRtl = (s: string) => RTL.test(s);
@@ -20,8 +21,8 @@ export const FAMILY_CSS: Record<FontFamily, string> = {
   mono: '"Courier New", Courier, monospace',
 };
 
-export function cssFont(o: Pick<TextObj, "bold" | "italic" | "family">, px: number): string {
-  return `${o.italic ? "italic " : ""}${o.bold ? "700" : "400"} ${px}px ${FAMILY_CSS[o.family]}`;
+export function cssFont(o: Pick<TextObj, "bold" | "italic" | "family" | "font">, px: number): string {
+  return `${o.italic ? "italic " : ""}${o.bold ? "700" : "400"} ${px}px ${cssFamilies(o.font, FAMILY_CSS[o.family])}`;
 }
 
 let measureCtx: OffscreenCanvasRenderingContext2D | null = null;
@@ -40,7 +41,7 @@ export interface TextLayout {
 const cache = new Map<string, TextLayout>();
 
 export function layoutText(o: TextObj): TextLayout {
-  const key = [o.text, o.x, o.baseline, o.anchor, o.size, o.family, o.bold, o.italic, o.lineHeight].join("|");
+  const key = [o.text, o.x, o.baseline, o.anchor, o.size, o.family, o.font, o.bold, o.italic, o.lineHeight, fontsVersion()].join("|");
   const hit = cache.get(key);
   if (hit) return hit;
   const c = ctx();

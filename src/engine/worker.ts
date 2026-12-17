@@ -1,34 +1,46 @@
-// Web Worker that owns the MuPDF document, so heavy work never blocks the UI.
+// Web Worker that owns the MuPDF documents (one per open tab), so heavy work never blocks the UI.
 import type { PDFDocument } from "mupdf";
-import { exportPdf, extractPage, imagePng, openPdf, pageInfos, renderPage } from "./core.ts";
-import type { PageEdits } from "./types.ts";
+import { exportPdf, extractPage, imagePng, listFonts, openPdf, pageInfos, renderPage, renderRegion } from "./core.ts";
+import type { PageEdits, Rect } from "./types.ts";
 
-let original: Uint8Array | null = null;
-let doc: PDFDocument | null = null;
+interface Open {
+  original: Uint8Array;
+  doc: PDFDocument;
+}
 
-function requireDoc(): PDFDocument {
-  if (!doc) throw new Error("No document is open");
-  return doc;
+// Documents stay loaded for the whole session: an area copied from a closed
+// tab can still be pasted and saved.
+const docs = new Map<string, Open>();
+
+function get(id: string): Open {
+  const d = docs.get(id);
+  if (!d) throw new Error("This document is not open");
+  return d;
 }
 
 const api = {
-  open(bytes: Uint8Array) {
-    original = bytes.slice();
-    doc = openPdf(bytes);
-    return pageInfos(doc);
+  open(id: string, bytes: Uint8Array) {
+    const original = bytes.slice();
+    docs.set(id, { original, doc: openPdf(bytes) });
+    return pageInfos(get(id).doc);
   },
-  extract(page: number) {
-    return extractPage(requireDoc(), page);
+  fonts(id: string) {
+    return listFonts(get(id).original);
   },
-  render(page: number, scale: number, edits: PageEdits | null) {
-    return renderPage(requireDoc(), page, scale, edits ?? undefined);
+  extract(id: string, page: number) {
+    return extractPage(get(id).doc, page);
   },
-  image(page: number, imageIndex: number) {
-    return imagePng(requireDoc(), page, imageIndex);
+  render(id: string, page: number, scale: number, edits: PageEdits | null) {
+    return renderPage(get(id).doc, page, scale, edits ?? undefined);
   },
-  export(edits: PageEdits[]) {
-    if (!original) throw new Error("No document is open");
-    return exportPdf(original, edits);
+  region(id: string, page: number, rect: Rect, scale: number) {
+    return renderRegion(get(id).doc, page, rect, scale);
+  },
+  image(id: string, page: number, imageIndex: number) {
+    return imagePng(get(id).doc, page, imageIndex);
+  },
+  export(id: string, edits: PageEdits[]) {
+    return exportPdf(get(id).original, edits, (src) => get(src).doc);
   },
 };
 

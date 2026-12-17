@@ -1,7 +1,8 @@
 // Side panel: properties of the selected object, and the list of changes.
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import type { Anchor, FontFamily, SourceItem } from "../engine/types.ts";
-import { hexToRgb, isChanged, objBounds, rgbToHex, savesAsVectorText, type Obj } from "../editor/model.ts";
+import { addDeviceFonts, allFonts, getFont, useFontsVersion, variantOf } from "../editor/fonts.ts";
+import { hexToRgb, isChanged, objBounds, rgbToHex, savesAsVectorText, type Obj, type TextObj } from "../editor/model.ts";
 import { layoutText } from "../editor/text.ts";
 import { Icon } from "./icons.tsx";
 
@@ -18,6 +19,9 @@ interface Props {
   onEditText(id: string): void;
   getObjects(): Obj[];
   checkpoint(before: Obj[]): void;
+  onCopy(): void;
+  onPickStyle(o: TextObj): void;
+  onError(msg: string): void;
 }
 
 export function Inspector(p: Props) {
@@ -47,6 +51,15 @@ function Help() {
           <b>مسح منطقة</b>: ارسم مربع فوق أي جزء (حتى في الملفات المصورة) لإزالته.
         </li>
         <li>
+          <b>نص جديد</b> بيكمّل بنفس خط آخر نص اخترته، وتقدر تختار أي خط من خطوط الملف أو جهازك.
+        </li>
+        <li>
+          <b>فرشاة التنسيق</b>: اضغط على نص تاخد خطه وحجمه ولونه، وبعدين على أي نص تاني (حتى في ملف تاني).
+        </li>
+        <li>
+          <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>Ctrl</kbd>+<kbd>V</kbd> لنسخ أي عنصر ولصقه في أي ملف مفتوح. <b>نسخ منطقة</b> ينسخ أي جزء من الصفحة كما هو.
+        </li>
+        <li>
           <kbd>Ctrl</kbd>+<kbd>Z</kbd> تراجع، <kbd>Ctrl</kbd>+<kbd>Y</kbd> إعادة.
         </li>
       </ul>
@@ -64,8 +77,13 @@ function Properties(p: Props & { selected: Obj }) {
 
   const header = (
     <div className="panel-head">
-      <h3>{o.kind === "text" ? "نص" : o.kind === "image" ? "صورة" : o.kind === "erase" ? "منطقة ممسوحة" : "مستطيل"}</h3>
+      <h3>{o.kind === "text" ? "نص" : o.kind === "image" ? "صورة" : o.kind === "erase" ? "منطقة ممسوحة" : o.kind === "region" ? "منطقة منسوخة" : "مستطيل"}</h3>
       <div className="row-actions">
+        {o.kind !== "erase" && (
+          <button className="icon-btn" title="نسخ (Ctrl+C) — والصقه في أي ملف" onClick={p.onCopy}>
+            <Icon.Copy />
+          </button>
+        )}
         {"sourceId" in o && o.sourceId && changed && (
           <button className="icon-btn" title="رجّع الأصلي" onClick={() => p.onRevert(o.id)}>
             <Icon.Revert />
@@ -126,19 +144,20 @@ function Properties(p: Props & { selected: Obj }) {
             <input type="color" value={rgbToHex(o.color)} onChange={(e) => set({ color: hexToRgb(e.target.value) })} />
           </label>
         </div>
-        <label className="field">
-          <span>الخط</span>
-          <select value={o.family} onChange={(e) => set({ family: e.target.value as FontFamily })}>
-            <option value="sans">Sans (Arial / Helvetica)</option>
-            <option value="serif">Serif (Times)</option>
-            <option value="mono">Mono (Courier)</option>
-          </select>
-        </label>
+        <FontPicker o={o} set={set} onError={p.onError} />
         <div className="toggles">
-          <button className={"toggle" + (o.bold ? " on" : "")} title="عريض" onClick={() => set({ bold: !o.bold })}>
+          <button
+            className={"toggle" + (o.bold ? " on" : "")}
+            title="عريض"
+            onClick={() => set({ bold: !o.bold, font: variantOf(o.font, !o.bold, o.italic) })}
+          >
             <Icon.Bold />
           </button>
-          <button className={"toggle" + (o.italic ? " on" : "")} title="مائل" onClick={() => set({ italic: !o.italic })}>
+          <button
+            className={"toggle" + (o.italic ? " on" : "")}
+            title="مائل"
+            onClick={() => set({ italic: !o.italic, font: variantOf(o.font, o.bold, !o.italic) })}
+          >
             <Icon.Italic />
           </button>
           <span className="sep" />
@@ -162,8 +181,11 @@ function Properties(p: Props & { selected: Obj }) {
               الخط الأصلي: <code>{src.fontName}</code> · {src.size.toFixed(1)}pt
             </div>
           )}
-          <div>{savesAsVectorText(o) ? "هيتحفظ كنص حقيقي (ينفع تنسخه وتدور فيه)." : "هيتحفظ كصورة عالية الدقة عشان الحروف العربية تظهر صح."}</div>
+          <div>{saveNote(o)}</div>
         </div>
+        <button className="btn wide" onClick={() => p.onPickStyle(o)} title="خد تنسيق النص ده وطبّقه على نصوص تانية">
+          <Icon.Brush /> انسخ التنسيق (فرشاة)
+        </button>
       </section>
     );
   }
@@ -239,6 +261,22 @@ function Properties(p: Props & { selected: Obj }) {
     );
   }
 
+  if (o.kind === "region") {
+    return (
+      <section className="panel">
+        {header}
+        <p className="muted">
+          منسوخة من «{o.src.docTitle}» صفحة {o.src.page + 1}. بتتحفظ زي ما هي (نص وخطوط حقيقية مش صورة).
+        </p>
+        <label className="field">
+          <span>الشفافية {Math.round(o.opacity * 100)}%</span>
+          <input type="range" min={0.05} max={1} step={0.05} value={o.opacity} onChange={(e) => set({ opacity: parseFloat(e.target.value) })} />
+        </label>
+        <p className="muted">اسحب الأركان لتغيير الحجم، أو امسك Shift للتغيير بحرية.</p>
+      </section>
+    );
+  }
+
   return (
     <section className="panel">
       {header}
@@ -270,6 +308,7 @@ function describe(o: Obj, sources: Map<string, SourceItem>): string {
     return o.version > 0 ? "استبدال صورة" : "تحريك/تحجيم صورة";
   }
   if (o.kind === "erase") return "مسح منطقة";
+  if (o.kind === "region") return `منطقة من «${o.src.docTitle}»`;
   return "مستطيل";
 }
 
@@ -295,6 +334,90 @@ function Changes(p: Props) {
         ))}
       </ol>
     </section>
+  );
+}
+
+function saveNote(o: TextObj): string {
+  const mode = savesAsVectorText(o);
+  if (mode === "builtin") return "هيتحفظ كنص حقيقي (ينفع تنسخه وتدور فيه).";
+  if (mode === "font") return "هيتحفظ كنص حقيقي بنفس الخط، ولو فيه حرف مش موجود في الخط المضمّن هيتحفظ كصورة عالية الدقة.";
+  return "هيتحفظ كصورة عالية الدقة بنفس شكله بالظبط (عشان الحروف العربية أو الخط يظهروا صح).";
+}
+
+const GENERIC: { value: FontFamily; label: string }[] = [
+  { value: "sans", label: "Sans (Arial / Helvetica)" },
+  { value: "serif", label: "Serif (Times)" },
+  { value: "mono", label: "Mono (Courier)" },
+];
+
+function FontPicker({ o, set, onError }: { o: TextObj; set: (patch: Partial<TextObj>) => void; onError: (m: string) => void }) {
+  useFontsVersion();
+  const [loading, setLoading] = useState(false);
+  const fonts = allFonts();
+  const docFonts = fonts.filter((f) => f.source === "document").sort((a, b) => a.label.localeCompare(b.label));
+  const deviceFonts = fonts.filter((f) => f.source === "device").sort((a, b) => a.label.localeCompare(b.label));
+  const value = o.font && getFont(o.font) ? o.font : `generic:${o.family}`;
+  return (
+    <label className="field">
+      <span>الخط</span>
+      <select
+        value={value}
+        onChange={(e) => {
+          const v = e.target.value;
+          if (v.startsWith("generic:")) set({ font: undefined, family: v.slice(8) as FontFamily });
+          else {
+            const f = getFont(v)!;
+            set({ font: f.name, family: f.family, bold: f.bold, italic: f.italic });
+          }
+        }}
+      >
+        {docFonts.length > 0 && (
+          <optgroup label="خطوط الملفات المفتوحة">
+            {docFonts.map((f) => (
+              <option key={f.name} value={f.name}>
+                {f.label}
+                {f.embedded ? "" : " (مش مضمّن)"} — {f.docs.join("، ")}
+              </option>
+            ))}
+          </optgroup>
+        )}
+        <optgroup label="خطوط أساسية">
+          {GENERIC.map((g) => (
+            <option key={g.value} value={`generic:${g.value}`}>
+              {g.label}
+            </option>
+          ))}
+        </optgroup>
+        {deviceFonts.length > 0 && (
+          <optgroup label="خطوط الجهاز">
+            {deviceFonts.map((f) => (
+              <option key={f.name} value={f.name}>
+                {f.label}
+              </option>
+            ))}
+          </optgroup>
+        )}
+      </select>
+      {deviceFonts.length === 0 && (
+        <button
+          type="button"
+          className="link-btn"
+          disabled={loading}
+          onClick={async () => {
+            setLoading(true);
+            try {
+              await addDeviceFonts();
+            } catch (e) {
+              onError(e instanceof Error ? e.message : String(e));
+            } finally {
+              setLoading(false);
+            }
+          }}
+        >
+          {loading ? "جاري تحميل الخطوط…" : "+ استخدم خطوط الجهاز"}
+        </button>
+      )}
+    </label>
   );
 }
 

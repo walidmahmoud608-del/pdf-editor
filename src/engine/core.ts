@@ -1,6 +1,6 @@
 // PDF engine built on MuPDF. Runs in a Web Worker in the app, and in Node for tests.
 import * as mupdf from "mupdf";
-import type { DrawOp, ImageItem, PageEdits, PageInfo, Rect, RGB, SourceItem, TextItem } from "./types.ts";
+import type { DocFont, DrawOp, ImageItem, PageEdits, PageInfo, Rect, RGB, SourceItem, TextItem } from "./types.ts";
 import { hasRemovals } from "./types.ts";
 
 type PDFDocument = mupdf.PDFDocument;
@@ -339,8 +339,11 @@ function pdfString(text: string): string {
   return "(" + text.replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)") + ")";
 }
 
+/** Finds the open document a copied region comes from. */
+export type DocResolver = (docId: string) => PDFDocument;
+
 /** Applies removals (true removal of the original content) and then draws the new content. */
-export function applyPageEdits(doc: PDFDocument, index: number, edits: PageEdits): void {
+export function applyPageEdits(doc: PDFDocument, index: number, edits: PageEdits, resolve?: DocResolver): void {
   let page = doc.loadPage(index);
   const P = mupdf.PDFPage;
   // Inset a hair so neighbours that only touch the box survive.
@@ -350,12 +353,32 @@ export function applyPageEdits(doc: PDFDocument, index: number, edits: PageEdits
   redact(page, edits.removeText.map(inset), P.REDACT_IMAGE_NONE, P.REDACT_LINE_ART_NONE, P.REDACT_TEXT_REMOVE);
   if (!edits.draw.length) return;
   page = doc.loadPage(index);
-  drawOnPage(doc, page, edits.draw);
+  drawOnPage(doc, page, edits.draw, resolve);
 }
 
 let resourceCounter = 0;
 
-function drawOnPage(doc: PDFDocument, page: mupdf.PDFPage, ops: DrawOp[]) {
+/** A font file loaded once per export, with the text it can draw checked glyph by glyph. */
+class FontCache {
+  private loaded = new Map<Uint8Array, mupdf.Font | null>();
+  font(name: string, data: Uint8Array): mupdf.Font | null {
+    if (!this.loaded.has(data)) {
+      try {
+        this.loaded.set(data, new mupdf.Font(name, data));
+      } catch {
+        this.loaded.set(data, null);
+      }
+    }
+    return this.loaded.get(data)!;
+  }
+}
+
+function covers(font: mupdf.Font, text: string): boolean {
+  for (const ch of text) if (font.encodeCharacter(ch) <= 0) return false;
+  return true;
+}
+
+function drawOnPage(doc: PDFDocument, page: mupdf.PDFPage, ops: DrawOp[], resolve?: DocResolver) {
   const pageObj = page.getObject();
   let res = pageObj.get("Resources");
   if (res.isNull()) {
@@ -372,15 +395,16 @@ function drawOnPage(doc: PDFDocument, page: mupdf.PDFPage, ops: DrawOp[]) {
     }
     return d;
   };
-  const fonts = new Map<string, string>();
   const tag = `PE${Date.now().toString(36)}${resourceCounter++}`;
   let k = 0;
-  const fontRes = (name: string) => {
-    let id = fonts.get(name);
+  const fontIds = new Map<unknown, string>();
+  const fontCache = new FontCache();
+  const fontRes = (key: unknown, make: () => mupdf.Font) => {
+    let id = fontIds.get(key);
     if (!id) {
       id = `${tag}F${k++}`;
-      sub("Font").put(id, doc.addSimpleFont(new mupdf.Font(name), "Latin"));
-      fonts.set(name, id);
+      sub("Font").put(id, doc.addSimpleFont(make(), "Latin"));
+      fontIds.set(key, id);
     }
     return id;
   };
@@ -388,6 +412,15 @@ function drawOnPage(doc: PDFDocument, page: mupdf.PDFPage, ops: DrawOp[]) {
     const id = `${tag}G${k++}`;
     sub("ExtGState").put(id, doc.addObject({ Type: "ExtGState", ca: opacity, CA: opacity }));
     return id;
+  };
+  const imageRes = (data: Uint8Array) => {
+    const id = `${tag}I${k++}`;
+    sub("XObject").put(id, doc.addImage(new mupdf.Image(data)));
+    return id;
+  };
+  const placeImage = (rect: Rect, id: string) => {
+    const [x0, y0, x1, y1] = rect;
+    return [`${fmt(x1 - x0)} 0 0 ${fmt(-(y1 - y0))} ${fmt(x0)} ${fmt(y1)} cm`, `/${id} Do`];
   };
 
   const inv = mupdf.Matrix.invert(page.getTransform());
@@ -399,19 +432,41 @@ function drawOnPage(doc: PDFDocument, page: mupdf.PDFPage, ops: DrawOp[]) {
       const [x0, y0, x1, y1] = op.rect;
       out.push(`${op.color.map(fmt).join(" ")} rg`, `${fmt(x0)} ${fmt(y0)} ${fmt(x1 - x0)} ${fmt(y1 - y0)} re f`);
     } else if (op.type === "text") {
-      out.push(
-        "BT",
-        `/${fontRes(op.font)} ${fmt(op.size)} Tf`,
-        `${op.color.map(fmt).join(" ")} rg`,
-        `1 0 0 -1 ${fmt(op.x)} ${fmt(op.baseline)} Tm`,
-        `${pdfString(op.text)} Tj`,
-        "ET",
-      );
+      const all = op.lines.map((l) => l.text).join("");
+      let id: string | null = null;
+      if ("base14" in op.font) {
+        const name = op.font.base14;
+        id = fontRes(name, () => new mupdf.Font(name));
+      } else {
+        const { name, files } = op.font;
+        for (const data of files) {
+          const f = fontCache.font(name, data);
+          if (f && covers(f, all)) {
+            id = fontRes(data, () => f);
+            break;
+          }
+        }
+      }
+      if (id) {
+        out.push("BT", `/${id} ${fmt(op.size)} Tf`, `${op.color.map(fmt).join(" ")} rg`);
+        for (const l of op.lines) {
+          if (!l.text) continue;
+          out.push(`1 0 0 -1 ${fmt(l.x)} ${fmt(l.baseline)} Tm`, `${pdfString(l.text)} Tj`);
+        }
+        out.push("ET");
+      } else if (op.fallback) {
+        out.push(...placeImage(op.fallback.rect, imageRes(op.fallback.data)));
+      }
     } else if (op.type === "image") {
-      const id = `${tag}I${k++}`;
-      sub("XObject").put(id, doc.addImage(new mupdf.Image(op.data)));
+      out.push(...placeImage(op.rect, imageRes(op.data)));
+    } else if (op.type === "region") {
+      if (!resolve) throw new Error("Copied area needs its source document");
+      const id = `${tag}R${k++}`;
+      const { xobj, matrix } = regionXObject(doc, resolve(op.srcDoc), op.srcPage, op.srcRect, op.rect);
+      sub("XObject").put(id, xobj);
       const [x0, y0, x1, y1] = op.rect;
-      out.push(`${fmt(x1 - x0)} 0 0 ${fmt(-(y1 - y0))} ${fmt(x0)} ${fmt(y1)} cm`, `/${id} Do`);
+      // Clip to the box: the form's BBox clips too, this keeps rounding from bleeding.
+      out.push(`${fmt(x0)} ${fmt(y0)} ${fmt(x1 - x0)} ${fmt(y1 - y0)} re W n`, matrix.map(fmt).join(" ") + " cm", `/${id} Do`);
     }
     out.push("Q");
   }
@@ -429,10 +484,132 @@ function drawOnPage(doc: PDFDocument, page: mupdf.PDFPage, ops: DrawOp[]) {
   pageObj.put("Contents", arr);
 }
 
+/**
+ * Turns a rectangle of a source page into a Form XObject of `doc` (vector content kept),
+ * with the matrix that places it on `rect` (both rects in top-left page space).
+ */
+function regionXObject(doc: PDFDocument, source: PDFDocument, srcPage: number, srcRect: Rect, rect: Rect) {
+  // Work on a copy of the page with everything outside the area truly removed:
+  // clipping alone would carry the whole page (hidden, but extractable) into the target.
+  const src = new mupdf.PDFDocument();
+  src.graftPage(-1, source, srcPage);
+  srcPage = 0;
+  {
+    const tp = src.loadPage(0);
+    const [bx0, by0, bx1, by1] = tp.getBounds();
+    const m = 0.5;
+    const [ax0, ay0, ax1, ay1] = [srcRect[0] - m, srcRect[1] - m, srcRect[2] + m, srcRect[3] + m];
+    const outside: Rect[] = [
+      [bx0 - 1, by0 - 1, bx1 + 1, ay0],
+      [bx0 - 1, ay1, bx1 + 1, by1 + 1],
+      [bx0 - 1, ay0, ax0, ay1],
+      [ax1, ay0, bx1 + 1, ay1],
+    ].filter((r) => r[2] > r[0] && r[3] > r[1]) as Rect[];
+    const P = mupdf.PDFPage;
+    redact(tp, outside, P.REDACT_IMAGE_PIXELS, P.REDACT_LINE_ART_REMOVE_IF_COVERED, P.REDACT_TEXT_REMOVE);
+  }
+  const sp = src.loadPage(srcPage);
+  const spObj = sp.getObject();
+  const srcCtm = sp.getTransform();
+  const pdfBox = mupdf.Rect.transform(srcRect, mupdf.Matrix.invert(srcCtm));
+  const resources = doc.newGraftMap().graftObject(spObj.getInheritable("Resources"));
+  const parts: Uint8Array[] = [];
+  const add = (s: mupdf.PDFObject) => {
+    parts.push(s.readStream().asUint8Array().slice(), new Uint8Array([10]));
+  };
+  const contents = spObj.get("Contents");
+  if (contents.isArray()) contents.forEach((c) => add(c));
+  else if (!contents.isNull()) add(contents);
+  const buf = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) {
+    buf.set(p, o);
+    o += p.length;
+  }
+  const xobj = doc.addStream(buf, {
+    Type: "XObject",
+    Subtype: "Form",
+    BBox: [pdfBox[0], pdfBox[1], pdfBox[2], pdfBox[3]],
+    Resources: resources,
+  });
+  const sx = (rect[2] - rect[0]) / Math.max(0.01, srcRect[2] - srcRect[0]);
+  const sy = (rect[3] - rect[1]) / Math.max(0.01, srcRect[3] - srcRect[1]);
+  const C = mupdf.Matrix.concat;
+  const matrix = C(C(srcCtm, mupdf.Matrix.translate(-srcRect[0], -srcRect[1])), C(mupdf.Matrix.scale(sx, sy), mupdf.Matrix.translate(rect[0], rect[1])));
+  return { xobj, matrix };
+}
+
 /** Produces the edited PDF from the original bytes and the edits of every page. */
-export function exportPdf(original: Uint8Array, edits: PageEdits[]): Uint8Array {
+export function exportPdf(original: Uint8Array, edits: PageEdits[], resolve?: DocResolver): Uint8Array {
   const doc = openPdf(original);
-  for (const e of edits) applyPageEdits(doc, e.page, e);
+  for (const e of edits) applyPageEdits(doc, e.page, e, resolve);
   const buf = doc.saveToBuffer("garbage=compact,compress=yes,compress-images=yes,compress-fonts=yes");
   return buf.asUint8Array().slice();
+}
+
+/* ------------------------------------------------------------------ */
+/* Fonts and copied areas                                              */
+/* ------------------------------------------------------------------ */
+
+const STANDARD_14 = /^(Helvetica|Times|Courier|Symbol|ZapfDingbats)/;
+
+/**
+ * Every font of a PDF, with the files of its embedded subsets. Reads a separate
+ * copy of the file: walking every object of the editing copy upsets a later save.
+ */
+export function listFonts(bytes: Uint8Array): DocFont[] {
+  const doc = openPdf(bytes);
+  const byName = new Map<string, DocFont>();
+  for (let i = 1; i < doc.countObjects(); i++) {
+    let o: mupdf.PDFObject;
+    try {
+      o = doc.newIndirect(i).resolve();
+    } catch {
+      continue;
+    }
+    if (!o.isDictionary() || o.get("Type").asName() !== "Font") continue;
+    const subtype = o.get("Subtype").asName();
+    if (subtype === "CIDFontType0" || subtype === "CIDFontType2" || subtype === "Type3") continue;
+    const base = o.get("BaseFont");
+    if (!base.isName()) continue;
+    const name = cleanFontName(base.asName());
+    let fd = o.get("FontDescriptor");
+    if (subtype === "Type0") fd = o.get("DescendantFonts").get(0).get("FontDescriptor");
+    let file: Uint8Array | null = null;
+    if (!fd.isNull()) {
+      for (const key of ["FontFile2", "FontFile3", "FontFile"]) {
+        const s = fd.get(key);
+        if (s.isStream()) {
+          try {
+            file = s.readStream().asUint8Array().slice();
+          } catch {
+            /* unreadable font stream */
+          }
+          break;
+        }
+      }
+    }
+    const entry = byName.get(name) ?? { name, files: [], embedded: false };
+    if (file && !entry.files.some((f) => f.length === file!.length)) {
+      entry.files.push(file);
+      entry.embedded = true;
+    }
+    if (file || STANDARD_14.test(name) || !byName.has(name)) byName.set(name, entry);
+  }
+  // Largest subset first: it most likely has the most glyphs.
+  for (const f of byName.values()) f.files.sort((a, b) => b.length - a.length);
+  return [...byName.values()];
+}
+
+/** Renders a rectangle of a page to a transparent PNG at `scale` pixels per point. */
+export function renderRegion(doc: PDFDocument, index: number, rect: Rect, scale: number): Uint8Array {
+  const page = doc.loadPage(index);
+  const w = Math.max(1, Math.round((rect[2] - rect[0]) * scale));
+  const h = Math.max(1, Math.round((rect[3] - rect[1]) * scale));
+  const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, w, h], true);
+  pix.clear(0);
+  const dev = new mupdf.DrawDevice(mupdf.Matrix.identity, pix);
+  page.run(dev, mupdf.Matrix.concat(mupdf.Matrix.translate(-rect[0], -rect[1]), mupdf.Matrix.scale(scale, scale)));
+  dev.close();
+  return pix.asPNG().slice();
 }

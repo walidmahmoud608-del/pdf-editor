@@ -1,6 +1,6 @@
 // One page: the original on one side, the editable copy on the other.
 import { memo, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as RPointerEvent } from "react";
-import { engine } from "../engine/client.ts";
+import type { Engine } from "../engine/client.ts";
 import type { PageEdits, PageInfo, Rect, SourceItem, TextItem } from "../engine/types.ts";
 import {
   buildRemovals,
@@ -8,17 +8,20 @@ import {
   isChanged,
   newId,
   objBounds,
+  type RegionObj,
   type ImageObj,
   type Obj,
   type TextObj,
 } from "../editor/model.ts";
 import { cssFont, drawText, layoutText } from "../editor/text.ts";
+import { ensureFont } from "../editor/fonts.ts";
 import { sampleBackground } from "../editor/sample.ts";
 
-export type Tool = "select" | "text" | "erase" | "shape";
+export type Tool = "select" | "text" | "erase" | "shape" | "brush" | "area";
 export type ViewMode = "split" | "edited" | "original";
 
 export interface EditorCtx {
+  engine: Engine;
   select(id: string | null): void;
   setHover(id: string | null): void;
   startEditing(id: string): void;
@@ -31,6 +34,12 @@ export interface EditorCtx {
   getObjects(): Obj[];
   imageSrc(o: ImageObj): string | null;
   ensureImage(o: ImageObj): void;
+  /** Brush tool: pick the style of a text, or apply the picked style to it. */
+  brushClick(id: string): void;
+  /** Copy-area tool: a rectangle of this page was drawn. */
+  copyArea(page: number, rect: Rect): void;
+  /** A new text box in the current style. */
+  newText(page: number, x: number, y: number, text: string): TextObj;
 }
 
 interface Props {
@@ -44,12 +53,14 @@ interface Props {
   selectedId: string | null;
   hoverId: string | null;
   editingId: string | null;
+  /** Changes when fonts finish loading, so text is drawn again. */
+  fontsVersion: number;
   ctx: EditorCtx;
 }
 
 const renderScale = (zoom: number) => Math.min(4, Math.max(0.75, Math.ceil(zoom * (window.devicePixelRatio || 1) * 4) / 4));
 
-function useRender(page: number, scale: number, edits: PageEdits | null, enabled: boolean, delay: number) {
+function useRender(engine: Engine, page: number, scale: number, edits: PageEdits | null, enabled: boolean, delay: number) {
   const key = edits ? JSON.stringify([edits.removeText, edits.removeImages, edits.removeAll]) : "";
   const [state, setState] = useState<{ url: string; key: string } | null>(null);
   useEffect(() => {
@@ -70,7 +81,7 @@ function useRender(page: number, scale: number, edits: PageEdits | null, enabled
       clearTimeout(t);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, scale, key, enabled]);
+  }, [engine, page, scale, key, enabled]);
   return state;
 }
 
@@ -92,10 +103,10 @@ function PageRowImpl(p: Props) {
   }, [visible, p.sources, info.index, p.ctx]);
 
   const scale = renderScale(zoom);
-  const original = useRender(info.index, scale, null, visible, 0);
+  const original = useRender(p.ctx.engine, info.index, scale, null, visible, 0);
   const removals = p.sources ? buildRemovals(info.index, p.objects, p.sourceMap) : null;
   const hasRemoval = !!removals && removals.removeText.length + removals.removeImages.length + removals.removeAll.length > 0;
-  const edited = useRender(info.index, scale, hasRemoval ? removals : null, visible && hasRemoval, 90);
+  const edited = useRender(p.ctx.engine, info.index, scale, hasRemoval ? removals : null, visible && hasRemoval, 90);
   const editedKey = hasRemoval ? JSON.stringify([removals!.removeText, removals!.removeImages, removals!.removeAll]) : "";
   const editedUrl = hasRemoval ? edited?.url ?? original?.url : original?.url;
   const stale = hasRemoval && edited?.key !== editedKey;
@@ -155,7 +166,7 @@ function OriginalPane(p: Props & { url?: string; w: number; h: number }) {
   const selected = p.selectedId ? sourceMap.get(p.selectedId) ?? null : null;
   const selectedObj = p.selectedId ? objects.find((o) => o.id === p.selectedId) : undefined;
   return (
-    <div className="sheet" dir="ltr" style={{ width: p.w, height: p.h }}>
+    <div className={`sheet tool-${p.tool === "brush" ? "brush" : "select"}`} dir="ltr" style={{ width: p.w, height: p.h }}>
       {p.url ? <img className="sheet-img" src={p.url} alt="" draggable={false} /> : <div className="sheet-loading" />}
       {sources?.map((s) => (
         <div
@@ -164,7 +175,7 @@ function OriginalPane(p: Props & { url?: string; w: number; h: number }) {
           style={rectStyle(s.bbox, zoom)}
           onMouseEnter={() => p.ctx.setHover(s.id)}
           onMouseLeave={() => p.ctx.setHover(null)}
-          onClick={() => p.ctx.select(s.id)}
+          onClick={() => (p.tool === "brush" && s.kind === "text" ? p.ctx.brushClick(s.id) : p.ctx.select(s.id))}
         />
       ))}
       {selected && <div className="sel-ghost" style={rectStyle(selected.bbox, zoom)} />}
@@ -178,7 +189,8 @@ function OriginalPane(p: Props & { url?: string; w: number; h: number }) {
 type Drag =
   | { mode: "move"; id: string; sx: number; sy: number; before: Obj[]; base: Obj; moved: boolean }
   | { mode: "resize"; id: string; corner: string; sx: number; sy: number; before: Obj[]; base: Obj; free: boolean }
-  | { mode: "draw"; id: string; sx: number; sy: number; before: Obj[]; kind: "erase" | "shape" };
+  | { mode: "draw"; id: string; sx: number; sy: number; before: Obj[]; kind: "erase" | "shape" }
+  | { mode: "area"; sx: number; sy: number };
 
 function translate(o: Obj, dx: number, dy: number): Obj {
   if (o.kind === "text") return { ...o, x: o.x + dx, baseline: o.baseline + dy };
@@ -201,6 +213,7 @@ function EditPane(
   const drag = useRef<Drag | null>(null);
   // Pointer capture retargets dblclick to the sheet, so remember what was pressed.
   const lastHitId = useRef<string | null>(null);
+  const [area, setArea] = useState<Rect | null>(null);
   const byId = new Map(objects.map((o) => [o.id, o]));
 
   const toPt = (e: { clientX: number; clientY: number }) => {
@@ -225,7 +238,16 @@ function EditPane(
     lastHitId.current = hit?.dataset.id ?? null;
     const before = ctx.getObjects();
 
-    if (handle && p.selectedId) {
+    if (p.tool === "brush") {
+      if (hit) {
+        ctx.brushClick(hit.dataset.id!);
+        e.preventDefault();
+      }
+      return;
+    } else if (p.tool === "area") {
+      drag.current = { mode: "area", sx: x, sy: y };
+      setArea([x, y, x, y]);
+    } else if (handle && p.selectedId) {
       const base = objOf(p.selectedId);
       if (!base) return;
       drag.current = { mode: "resize", id: base.id, corner: handle.dataset.handle!, sx: x, sy: y, before, base, free: e.shiftKey };
@@ -243,23 +265,8 @@ function EditPane(
       ctx.select(id);
       drag.current = { mode: "move", id, sx: x, sy: y, before, base, moved: false };
     } else if (p.tool === "text") {
-      const size = 14;
-      const o: TextObj = {
-        kind: "text",
-        id: newId("text"),
-        page: info.index,
-        x,
-        baseline: y + size * 0.8,
-        anchor: "left",
-        text: "",
-        size,
-        color: [0, 0, 0],
-        family: "sans",
-        bold: false,
-        italic: false,
-        opacity: 1,
-        lineHeight: 1.2,
-      };
+      // New text continues in the style last used (or picked with the brush).
+      const o = ctx.newText(info.index, x, y, "");
       ctx.update((objs) => [...objs, o], false);
       ctx.select(o.id);
       ctx.startEditing(o.id);
@@ -297,6 +304,10 @@ function EditPane(
       ctx.update((objs) => objs.map((o) => (o.id === d.id ? ({ ...o, rect: r } as Obj) : o)), false);
     } else if (d.mode === "resize") {
       ctx.update((objs) => upsert(objs, resized(d.base, d.corner, dx, dy, d.free || e.shiftKey)), false);
+    } else if (d.mode === "area") {
+      const cx = Math.max(0, Math.min(info.width, x));
+      const cy = Math.max(0, Math.min(info.height, y));
+      setArea([Math.min(d.sx, cx), Math.min(d.sy, cy), Math.max(d.sx, cx), Math.max(d.sy, cy)]);
     }
   };
 
@@ -305,7 +316,14 @@ function EditPane(
     drag.current = null;
     if (!d) return;
     rootRef.current?.releasePointerCapture(e.pointerId);
-    if (d.mode === "move") {
+    if (d.mode === "area") {
+      const r = area;
+      setArea(null);
+      if (r && (r[2] - r[0]) * zoom >= 4 && (r[3] - r[1]) * zoom >= 4) {
+        ctx.copyArea(info.index, r);
+        ctx.setTool("select");
+      }
+    } else if (d.mode === "move") {
       if (d.moved) ctx.checkpoint(d.before);
     } else if (d.mode === "resize") {
       ctx.checkpoint(d.before);
@@ -382,11 +400,13 @@ function EditPane(
           changed={isChanged(o, sourceMap)}
           hidden={o.id === p.editingId}
           hover={p.hoverId === o.id}
+          fontsVersion={p.fontsVersion}
           ctx={ctx}
         />
       ))}
 
       {selectedVisible && selected && <Selection o={selected} zoom={zoom} />}
+      {area && <div className="area-sel" style={rectStyle(area, zoom)} />}
       {editing && editing.kind === "text" && editing.page === info.index && (
         <TextEditor key={editing.id} o={editing} zoom={zoom} ctx={ctx} />
       )}
@@ -405,7 +425,7 @@ function resized(base: Obj, corner: string, dx: number, dy: number, free: boolea
   let ny = (north ? b[1] : b[3]) + dy;
   const bw = b[2] - b[0];
   const bh = b[3] - b[1];
-  if (base.kind === "text" || (base.kind === "image" && !free)) {
+  if (base.kind === "text" || ((base.kind === "image" || base.kind === "region") && !free)) {
     const s = Math.max(0.1, Math.max(Math.abs(nx - fx) / Math.max(bw, 0.01), Math.abs(ny - fy) / Math.max(bh, 0.01)));
     if (base.kind === "text") {
       return {
@@ -449,6 +469,7 @@ const ObjView = memo(function ObjView({
   changed: boolean;
   hidden: boolean;
   hover: boolean;
+  fontsVersion: number;
   ctx: EditorCtx;
 }) {
   const common = {
@@ -475,6 +496,7 @@ const ObjView = memo(function ObjView({
       />
     );
   }
+  if (o.kind === "region") return <RegionView o={o} zoom={zoom} className={cls} common={common} />;
   return (
     <div
       {...common}
@@ -483,6 +505,14 @@ const ObjView = memo(function ObjView({
     />
   );
 });
+
+function RegionView({ o, zoom, className, common }: { o: RegionObj; zoom: number; className: string; common: Record<string, unknown> }) {
+  return (
+    <div {...common} className={className + " region-obj"} style={{ ...rectStyle(o.rect, zoom), opacity: o.opacity }}>
+      {o.url ? <img src={o.url} alt="" draggable={false} /> : <div className="img-loading" />}
+    </div>
+  );
+}
 
 function TextView({
   o,
@@ -498,6 +528,7 @@ function TextView({
   common: Record<string, unknown>;
 }) {
   const ref = useRef<HTMLCanvasElement>(null);
+  ensureFont(o.font);
   const layout = layoutText(o);
   const pad = o.size * 0.15;
   const r: Rect = [layout.bbox[0] - pad, layout.bbox[1] - pad, layout.bbox[2] + pad, layout.bbox[3] + pad];

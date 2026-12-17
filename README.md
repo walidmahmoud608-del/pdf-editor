@@ -15,6 +15,15 @@ with the edited copy side by side. Files never leave the machine.
 - **Images**: move, resize (aspect locked, Shift for free), replace, change opacity, delete, or add new images.
 - **Erase area**: drag a box over anything (text, images, line art, even a scanned page) to remove it, with an
   automatic background colour.
+- **Same font**: edited and new text uses the PDF's own embedded fonts (every font of every open file is in the
+  font list), so a line continues in exactly the same typeface. Any letter can be typed: letters missing from the
+  embedded subset come from the installed font of the same name. Fonts installed on the computer can be added too
+  (Chrome / Edge).
+- **Format brush**: pick a text's style (font, size, colour, bold, italic) and click other texts to apply it,
+  in the same file or another one. New text continues in the last style used.
+- **Several PDFs at once** in tabs. `Ctrl+C` / `Ctrl+V` copies any text, image or shape from one file to another.
+  **Copy area** copies any rectangle of a page (a stamp, signature, logo, table) as vector content, so it stays
+  sharp and its text stays real text.
 - **New text and shapes** anywhere on the page.
 - **Side by side**: original | edited, with changed parts highlighted on the original; or either one alone.
 - **Changes list** with one-click revert, full undo/redo (`Ctrl+Z` / `Ctrl+Y`), `Ctrl+S` to download.
@@ -24,8 +33,12 @@ with the edited copy side by side. Files never leave the machine.
 The original content is **really removed** from the file, not covered: edits go through MuPDF redaction
 (`src/engine/core.ts`), then the new content is drawn on top.
 
-- Latin text is saved as real, selectable text using the PDF built-in fonts (Helvetica / Times / Courier, which
-  match Arial / Times New Roman / Courier New on screen).
+- Latin text is saved as real, selectable text in the chosen font: the PDF's embedded font file when it has every
+  letter, otherwise the PDF built-in fonts (Helvetica / Times / Courier) for the basic families.
+- When the embedded font lacks a letter, or the text is in a font that isn't embedded, the text is saved as a
+  high-resolution image so it looks exactly as on screen.
+- A copied area becomes a Form XObject made from the source page with everything outside the area removed by
+  redaction, so nothing else of the source page travels into the other file.
 - Arabic and other scripts are drawn by the browser (correct shaping) and embedded as a high-resolution image (~360 dpi).
 - When an image moves or is replaced, its old pixels are wiped from the file.
 
@@ -51,7 +64,9 @@ The build is a static site (no server needed) and can be hosted on any static ho
 ## Limits
 
 - Scanned PDFs have no text layer: use **erase area** + **text** to change them (no OCR yet).
-- The original embedded fonts can't be reused, so an edited line uses the closest standard font (sans / serif / mono).
+- PDF fonts are usually embedded as subsets: a letter the original file never used isn't in the file, so a line
+  with such letters is saved as an image (it looks the same, but isn't selectable text).
+- Copy area copies the original content of the page, not unsaved edits on it.
 - Rotated or vertical text is not editable line by line (erase area still works on it).
 
 ## License note

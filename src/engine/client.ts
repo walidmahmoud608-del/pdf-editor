@@ -1,5 +1,6 @@
 // Promise-based access to the engine worker.
 import type { EngineApi } from "./worker.ts";
+import type { PageEdits, Rect } from "./types.ts";
 
 type Method = keyof EngineApi;
 type Result<M extends Method> = ReturnType<EngineApi[M]>;
@@ -24,16 +25,26 @@ function call<M extends Method>(method: M, args: Parameters<EngineApi[M]>, trans
   });
 }
 
-export const engine = {
-  open: (bytes: Uint8Array) => call("open", [bytes], [bytes.buffer]),
-  extract: (page: number) => call("extract", [page]),
-  render: (page: number, scale: number, edits: Parameters<EngineApi["render"]>[2] = null) =>
-    call("render", [page, scale, edits]),
-  image: (page: number, imageIndex: number) => call("image", [page, imageIndex]),
-  export: (edits: Parameters<EngineApi["export"]>[0]) =>
-    call(
-      "export",
-      [edits],
-      edits.flatMap((e) => e.draw.flatMap((d) => (d.type === "image" ? [d.data.buffer] : []))),
-    ),
-};
+/** The engine, bound to one open document. */
+export function engineFor(docId: string) {
+  return {
+    open: (bytes: Uint8Array) => call("open", [docId, bytes], [bytes.buffer]),
+    fonts: () => call("fonts", [docId]),
+    extract: (page: number) => call("extract", [docId, page]),
+    render: (page: number, scale: number, edits: PageEdits | null = null) => call("render", [docId, page, scale, edits]),
+    region: (page: number, rect: Rect, scale: number) => call("region", [docId, page, rect, scale]),
+    image: (page: number, imageIndex: number) => call("image", [docId, page, imageIndex]),
+    export: (edits: PageEdits[]) =>
+      call(
+        "export",
+        [docId, edits],
+        edits.flatMap((e) =>
+          e.draw.flatMap((d) =>
+            d.type === "image" ? [d.data.buffer] : d.type === "text" && d.fallback ? [d.fallback.data.buffer] : [],
+          ),
+        ),
+      ),
+  };
+}
+
+export type Engine = ReturnType<typeof engineFor>;

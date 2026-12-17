@@ -140,4 +140,29 @@ export const Icon = {
       <path d="M4 6h16M10 10h10M4 14h16M10 18h10" />
     </Svg>
   ),
+  Brush: () => (
+    <Svg>
+      <rect x="4" y="3" width="14" height="6" rx="1.5" />
+      <path d="M18 6h2v5h-8v3" />
+      <rect x="10.5" y="14" width="3" height="7" rx="1" />
+    </Svg>
+  ),
+  CopyArea: () => (
+    <Svg>
+      <path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3" />
+      <rect x="8.5" y="8.5" width="7" height="7" rx="1" />
+    </Svg>
+  ),
+  Copy: () => (
+    <Svg>
+      <rect x="8" y="8" width="12" height="12" rx="2" />
+      <path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" />
+    </Svg>
+  ),
+  Paste: () => (
+    <Svg>
+      <path d="M9 4h6v3H9z" />
+      <path d="M15 5h2a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2" />
+    </Svg>
+  ),
 };
