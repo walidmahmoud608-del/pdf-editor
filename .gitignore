@@ -1,4 +1,19 @@
+# installed packages and build output
 node_modules
 dist
+
+# local scratch files (test renders of real documents)
 .scratch
+
+# secrets and local settings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.claude/settings.local.json
+
+# logs and OS files
 *.log
+.DS_Store
+Thumbs.db
