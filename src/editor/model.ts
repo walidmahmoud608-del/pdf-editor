@@ -80,7 +80,17 @@ export interface ShapeObj {
   rect: Rect;
   fill: RGB;
   opacity: number;
+  /** A highlighter: drawn in "multiply" so the text under it stays sharp. */
+  highlight?: boolean;
 }
+
+export const HIGHLIGHT_COLORS: RGB[] = [
+  [1, 0.93, 0.2],
+  [0.6, 0.95, 0.45],
+  [1, 0.62, 0.85],
+  [0.55, 0.85, 1],
+  [1, 0.72, 0.35],
+];
 
 /** An area copied from a page of an open PDF, kept as vector content. */
 export interface RegionObj {
@@ -292,7 +302,8 @@ export async function buildPageEdits(
   // Fills for erased areas go first, under everything else.
   for (const o of mine) if (o.kind === "erase" && o.fill) e.draw.push({ type: "fill", rect: o.rect, color: o.fill });
   for (const o of mine) {
-    if (o.kind === "shape") e.draw.push({ type: "fill", rect: o.rect, color: o.fill, opacity: o.opacity });
+    if (o.kind === "shape")
+      e.draw.push({ type: "fill", rect: o.rect, color: o.fill, opacity: o.opacity, ...(o.highlight ? { blend: "Multiply" as const } : {}) });
     else if (o.kind === "region")
       e.draw.push({ type: "region", srcDoc: o.src.docId, srcPage: o.src.page, srcRect: o.src.rect, rect: o.rect, opacity: o.opacity });
     else if (o.kind === "image" && !o.deleted) {

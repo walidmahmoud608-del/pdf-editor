@@ -85,7 +85,7 @@ function Properties(p: Props & { selected: Obj }) {
 
   const header = (
     <div className="panel-head">
-      <h3>{o.kind === "text" ? "نص" : o.kind === "image" ? "صورة" : o.kind === "erase" ? "منطقة ممسوحة" : o.kind === "region" ? "منطقة منسوخة" : "مستطيل"}</h3>
+      <h3>{o.kind === "text" ? "نص" : o.kind === "image" ? "صورة" : o.kind === "erase" ? "منطقة ممسوحة" : o.kind === "region" ? "منطقة منسوخة" : o.highlight ? "تظليل" : "مستطيل"}</h3>
       <div className="row-actions">
         {o.kind !== "erase" && (
           <button className="icon-btn" title="نسخ (Ctrl+C) — والصقه في أي ملف" onClick={p.onCopy}>
@@ -337,7 +337,7 @@ function describe(o: Obj, sources: Map<string, SourceItem>): string {
   }
   if (o.kind === "erase") return "مسح منطقة";
   if (o.kind === "region") return `منطقة من «${o.src.docTitle}»`;
-  return "مستطيل";
+  return o.highlight ? "تظليل" : "مستطيل";
 }
 
 function Changes(p: Props) {

@@ -21,6 +21,8 @@ with the edited copy side by side. Files never leave the machine.
   (Chrome / Edge).
 - **Style part of a text**: select a word or a line inside a text (on the page or in the side panel) and change
   only its font, size, colour, bold or italic (`Ctrl+B` / `Ctrl+I` while typing). Each part is saved in its own font.
+- **Highlighter**: click a line to highlight it, or drag across part of a line or several lines (one strip per line).
+  Five colours. It is saved in "multiply" mode, so the text under it stays sharp and stays real text.
 - **Smart guides**: while dragging, a magenta line shows when an item sits on the same line (baseline) or the same
   edge / centre as another item, or the page centre, and it snaps there. Hold `Ctrl` to move freely.
 - **Format brush**: pick a text's style (font, size, colour, bold, italic) and click other texts to apply it,

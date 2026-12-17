@@ -408,9 +408,11 @@ function drawOnPage(doc: PDFDocument, page: mupdf.PDFPage, ops: DrawOp[], resolv
     }
     return id;
   };
-  const alphaRes = (opacity: number) => {
+  const alphaRes = (opacity: number, blend?: string) => {
     const id = `${tag}G${k++}`;
-    sub("ExtGState").put(id, doc.addObject({ Type: "ExtGState", ca: opacity, CA: opacity }));
+    const gs: Record<string, unknown> = { Type: "ExtGState", ca: opacity, CA: opacity };
+    if (blend) gs.BM = doc.newName(blend);
+    sub("ExtGState").put(id, doc.addObject(gs));
     return id;
   };
   const imageRes = (data: Uint8Array) => {
@@ -427,7 +429,8 @@ function drawOnPage(doc: PDFDocument, page: mupdf.PDFPage, ops: DrawOp[], resolv
   const out: string[] = ["Q", "q", inv.map(fmt).join(" ") + " cm"];
   for (const op of ops) {
     out.push("q");
-    if (op.opacity !== undefined && op.opacity < 1) out.push(`/${alphaRes(op.opacity)} gs`);
+    const blend = op.type === "fill" ? op.blend : undefined;
+    if ((op.opacity !== undefined && op.opacity < 1) || blend) out.push(`/${alphaRes(op.opacity ?? 1, blend)} gs`);
     if (op.type === "fill") {
       const [x0, y0, x1, y1] = op.rect;
       out.push(`${op.color.map(fmt).join(" ")} rg`, `${fmt(x0)} ${fmt(y0)} ${fmt(x1 - x0)} ${fmt(y1 - y0)} re f`);

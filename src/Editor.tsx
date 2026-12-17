@@ -1,13 +1,14 @@
 // One open PDF: its toolbar, pages (original | edited), inspector and history.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { engineFor } from "./engine/client.ts";
-import type { PageInfo, Rect, SourceItem } from "./engine/types.ts";
+import type { PageInfo, Rect, RGB, SourceItem } from "./engine/types.ts";
 import { addDocumentFonts, getFont, useFontsVersion } from "./editor/fonts.ts";
 import { useHistory } from "./editor/history.ts";
 import {
   applyStyle,
   buildPageEdits,
   fromSource,
+  HIGHLIGHT_COLORS,
   isChanged,
   moveObj,
   newId,
@@ -97,6 +98,9 @@ export default function Editor({ docId, title, file, active, shared, handle }: P
   const textSelRef = useRef(textSel);
   textSelRef.current = textSel;
   const [tool, setTool] = useState<Tool>("select");
+  const [hlColor, setHlColor] = useState<RGB>(HIGHLIGHT_COLORS[0]);
+  const hlColorRef = useRef(hlColor);
+  hlColorRef.current = hlColor;
   const [view, setView] = useState<ViewMode>("split");
   const [zoom, setZoom] = useState(1);
   const [activePage, setActivePage] = useState(0);
@@ -431,6 +435,7 @@ export default function Editor({ docId, title, file, active, shared, handle }: P
         setEditingId(id);
       },
       stopEditing: () => setEditingId(null),
+      highlightColor: () => hlColorRef.current,
       setTool: (t) => {
         if (t !== "brush") sharedRef.current.setBrush({ ...sharedRef.current.brush, on: false });
         setTool(t);
@@ -667,6 +672,13 @@ export default function Editor({ docId, title, file, active, shared, handle }: P
             <ToolBtn on={effectiveTool === "text"} onClick={() => ctx.setTool("text")} label="نص" icon={<Icon.Text />} />
             <ToolBtn on={false} onClick={() => addImageRef.current?.click()} label="صورة" icon={<Icon.Image />} />
             <ToolBtn on={effectiveTool === "erase"} onClick={() => ctx.setTool("erase")} label="مسح منطقة" icon={<Icon.Erase />} />
+            <ToolBtn
+              on={effectiveTool === "highlight"}
+              onClick={() => ctx.setTool("highlight")}
+              label="تظليل"
+              icon={<Icon.Highlight />}
+              title="اضغط على أي سطر لتظليله، أو اسحب على جزء منه أو على كذا سطر"
+            />
             <ToolBtn on={effectiveTool === "shape"} onClick={() => ctx.setTool("shape")} label="مستطيل" icon={<Icon.Rect />} />
             <ToolBtn
               on={effectiveTool === "brush"}
@@ -721,6 +733,25 @@ export default function Editor({ docId, title, file, active, shared, handle }: P
           <button className="btn primary" onClick={download} disabled={!!busy} title="Ctrl+S">
             <Icon.Download /> تحميل PDF {changedCount > 0 && <span className="pill">{changedCount}</span>}
           </button>
+        </div>
+      )}
+
+      {effectiveTool === "highlight" && (
+        <div className="brush-bar">
+          <Icon.Highlight />
+          <span>اضغط على أي سطر لتظليله، أو اسحب على جزء منه أو على كذا سطر</span>
+          <span className="hl-colors">
+            {HIGHLIGHT_COLORS.map((c) => (
+              <button
+                key={c.join()}
+                className={"swatch" + (c === hlColor ? " on" : "")}
+                style={{ background: `rgb(${c.map((v) => v * 255).join(",")})` }}
+                onClick={() => setHlColor(c)}
+                title="لون التظليل"
+              />
+            ))}
+          </span>
+          <span className="muted">Esc للإنهاء</span>
         </div>
       )}
 

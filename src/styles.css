@@ -429,12 +429,15 @@ code {
   cursor: text;
 }
 .editable.tool-erase,
+.editable.tool-highlight,
 .editable.tool-shape {
   cursor: crosshair;
 }
 .editable.tool-erase .hit,
+.editable.tool-highlight .hit,
 .editable.tool-shape .hit,
 .editable.tool-erase .obj,
+.editable.tool-highlight .obj,
 .editable.tool-shape .obj {
   pointer-events: none;
 }
@@ -971,4 +974,24 @@ code {
   /* The text's line: a little stronger, like Photoshop's baseline guide. */
   height: 1.5px;
   box-shadow: 0 0 0 0.5px rgba(255, 43, 214, 0.35);
+}
+
+/* ---------- highlighter ---------- */
+.editable.tool-highlight {
+  cursor: text;
+}
+.hl-colors {
+  display: inline-flex;
+  gap: 6px;
+}
+.hl-colors .swatch {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  cursor: pointer;
+  border-radius: 50%;
+}
+.hl-colors .swatch.on {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }

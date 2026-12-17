@@ -43,6 +43,13 @@ export const Icon = {
       <path d="M9 9l6 6" />
     </Svg>
   ),
+  Highlight: () => (
+    <Svg>
+      <path d="M15.5 4.5l4 4L11 17l-4.5 1 1-4.5z" />
+      <path d="M13 7l4 4" />
+      <path d="M4 21h9" />
+    </Svg>
+  ),
   Rect: () => (
     <Svg>
       <rect x="4" y="5" width="16" height="14" rx="1.5" />

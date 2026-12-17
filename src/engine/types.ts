@@ -64,7 +64,7 @@ export interface PageEdits {
 }
 
 export type DrawOp =
-  | { type: "fill"; rect: Rect; color: RGB; opacity?: number }
+  | { type: "fill"; rect: Rect; color: RGB; opacity?: number; /** "Multiply" for a highlighter: the text under it stays sharp. */ blend?: "Multiply" }
   | TextOp
   | { type: "image"; rect: Rect; data: Uint8Array; opacity?: number }
   | RegionOp;

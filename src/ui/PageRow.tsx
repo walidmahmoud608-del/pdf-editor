@@ -1,7 +1,7 @@
 // One page: the original on one side, the editable copy on the other.
 import { memo, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as RPointerEvent } from "react";
 import type { Engine } from "../engine/client.ts";
-import type { PageEdits, PageInfo, Rect, SourceItem, TextItem } from "../engine/types.ts";
+import type { PageEdits, PageInfo, Rect, RGB, SourceItem, TextItem } from "../engine/types.ts";
 import {
   buildRemovals,
   fromSource,
@@ -11,15 +11,17 @@ import {
   type RegionObj,
   type ImageObj,
   type Obj,
+  type ShapeObj,
   type TextObj,
 } from "../editor/model.ts";
 import { cssFont, drawText, layoutText, rangeRects } from "../editor/text.ts";
 import { ensureFont, variantOf } from "../editor/fonts.ts";
 import { baseStyle, editText, styleAt, styleKey, styleRange, styleRuns } from "../editor/rich.ts";
 import { snap, type Guide, type GuideItem } from "../editor/guides.ts";
+import { highlightRects } from "../editor/highlight.ts";
 import { sampleBackground } from "../editor/sample.ts";
 
-export type Tool = "select" | "text" | "erase" | "shape" | "brush" | "area";
+export type Tool = "select" | "text" | "erase" | "shape" | "highlight" | "brush" | "area";
 export type ViewMode = "split" | "edited" | "original";
 
 export interface EditorCtx {
@@ -44,6 +46,8 @@ export interface EditorCtx {
   newText(page: number, x: number, y: number, text: string): TextObj;
   /** The selected part of a text being edited. */
   setTextSel(sel: TextSel | null): void;
+  /** Colour of the highlighter. */
+  highlightColor(): RGB;
 }
 
 interface Props {
@@ -194,7 +198,7 @@ function OriginalPane(p: Props & { url?: string; w: number; h: number }) {
 type Drag =
   | { mode: "move"; id: string; sx: number; sy: number; before: Obj[]; base: Obj; moved: boolean; me: GuideItem; others: GuideItem[] }
   | { mode: "resize"; id: string; corner: string; sx: number; sy: number; before: Obj[]; base: Obj; free: boolean }
-  | { mode: "draw"; id: string; sx: number; sy: number; before: Obj[]; kind: "erase" | "shape" }
+  | { mode: "draw"; id: string; sx: number; sy: number; before: Obj[]; kind: "erase" | "shape" | "highlight" }
   | { mode: "area"; sx: number; sy: number };
 
 /** What an item offers the smart guides: its box, and the baseline of each line for text. */
@@ -295,12 +299,14 @@ function EditPane(
       ctx.setTool("select");
       e.preventDefault();
       return;
-    } else if (p.tool === "erase" || p.tool === "shape") {
+    } else if (p.tool === "erase" || p.tool === "shape" || p.tool === "highlight") {
       const id = newId(p.tool);
       const o: Obj =
         p.tool === "erase"
           ? { kind: "erase", id, page: info.index, rect: [x, y, x, y], fill: null }
-          : { kind: "shape", id, page: info.index, rect: [x, y, x, y], fill: [1, 0.92, 0.23], opacity: 0.45 };
+          : p.tool === "highlight"
+            ? { kind: "shape", id, page: info.index, rect: [x, y, x, y], fill: ctx.highlightColor(), opacity: 1, highlight: true }
+            : { kind: "shape", id, page: info.index, rect: [x, y, x, y], fill: [1, 0.92, 0.23], opacity: 0.45 };
       ctx.update((objs) => [...objs, o], false);
       drag.current = { mode: "draw", id, sx: x, sy: y, before, kind: p.tool };
     } else {
@@ -353,6 +359,18 @@ function EditPane(
       if (d.moved) ctx.checkpoint(d.before);
     } else if (d.mode === "resize") {
       ctx.checkpoint(d.before);
+    } else if (d.mode === "draw" && d.kind === "highlight") {
+      const o = ctx.getObjects().find((x) => x.id === d.id) as ShapeObj | undefined;
+      const marks = o ? highlightRects(o.rect, (o.rect[2] - o.rect[0]) * zoom < 4 && (o.rect[3] - o.rect[1]) * zoom < 4, lineBoxes()) : [];
+      if (!o || !marks.length) {
+        ctx.update(() => d.before, false);
+        return;
+      }
+      // One highlight per line it covers.
+      const made: ShapeObj[] = marks.map((r, i) => ({ ...o, id: i === 0 ? o.id : newId("highlight"), rect: r }));
+      ctx.update((objs) => [...objs.filter((x) => x.id !== o.id), ...made], false);
+      ctx.checkpoint(d.before);
+      ctx.select(made[made.length - 1].id);
     } else if (d.mode === "draw") {
       const o = ctx.getObjects().find((x) => x.id === d.id);
       if (!o || o.kind === "text" || (o.rect[2] - o.rect[0]) * zoom < 4 || (o.rect[3] - o.rect[1]) * zoom < 4) {
@@ -372,6 +390,17 @@ function EditPane(
       ctx.select(o.id);
       if (d.kind === "shape") ctx.setTool("select");
     }
+  };
+
+  /** Every line of text on the page, as a box from the top of its letters to below the baseline. */
+  const lineBoxes = (): Rect[] => {
+    const boxes: Rect[] = [];
+    for (const s of sources ?? []) if (s.kind === "text" && !byId.has(s.id)) boxes.push(s.bbox);
+    for (const o of objects) {
+      if (o.kind !== "text" || o.deleted || !o.text.trim()) continue;
+      for (const l of layoutText(o).lines) if (l.text.trim()) boxes.push([l.left, l.baseline - l.ascent, l.left + l.width, l.baseline + l.descent]);
+    }
+    return boxes;
   };
 
   const onDoubleClick = (e: React.MouseEvent) => {
@@ -538,8 +567,13 @@ const ObjView = memo(function ObjView({
   return (
     <div
       {...common}
-      className={cls + " shape"}
-      style={{ ...rectStyle(o.rect, zoom), background: `rgb(${o.fill.map((v) => v * 255).join(",")})`, opacity: o.opacity }}
+      className={cls + " shape" + (o.highlight ? " highlight" : "")}
+      style={{
+        ...rectStyle(o.rect, zoom),
+        background: `rgb(${o.fill.map((v) => v * 255).join(",")})`,
+        opacity: o.opacity,
+        mixBlendMode: o.highlight ? "multiply" : undefined,
+      }}
     />
   );
 });
