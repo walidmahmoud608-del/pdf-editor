@@ -1,0 +1,617 @@
+// One page: the original on one side, the editable copy on the other.
+import { memo, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as RPointerEvent } from "react";
+import { engine } from "../engine/client.ts";
+import type { PageEdits, PageInfo, Rect, SourceItem, TextItem } from "../engine/types.ts";
+import {
+  buildRemovals,
+  fromSource,
+  isChanged,
+  newId,
+  objBounds,
+  type ImageObj,
+  type Obj,
+  type TextObj,
+} from "../editor/model.ts";
+import { cssFont, drawText, layoutText } from "../editor/text.ts";
+import { sampleBackground } from "../editor/sample.ts";
+
+export type Tool = "select" | "text" | "erase" | "shape";
+export type ViewMode = "split" | "edited" | "original";
+
+export interface EditorCtx {
+  select(id: string | null): void;
+  setHover(id: string | null): void;
+  startEditing(id: string): void;
+  stopEditing(): void;
+  setTool(t: Tool): void;
+  setActivePage(p: number): void;
+  requestSources(p: number): void;
+  update(fn: (objs: Obj[]) => Obj[], record?: boolean): void;
+  checkpoint(before: Obj[]): void;
+  getObjects(): Obj[];
+  imageSrc(o: ImageObj): string | null;
+  ensureImage(o: ImageObj): void;
+}
+
+interface Props {
+  info: PageInfo;
+  zoom: number;
+  view: ViewMode;
+  tool: Tool;
+  sources: SourceItem[] | undefined;
+  sourceMap: Map<string, SourceItem>;
+  objects: Obj[];
+  selectedId: string | null;
+  hoverId: string | null;
+  editingId: string | null;
+  ctx: EditorCtx;
+}
+
+const renderScale = (zoom: number) => Math.min(4, Math.max(0.75, Math.ceil(zoom * (window.devicePixelRatio || 1) * 4) / 4));
+
+function useRender(page: number, scale: number, edits: PageEdits | null, enabled: boolean, delay: number) {
+  const key = edits ? JSON.stringify([edits.removeText, edits.removeImages, edits.removeAll]) : "";
+  const [state, setState] = useState<{ url: string; key: string } | null>(null);
+  useEffect(() => {
+    if (!enabled) return;
+    let cancelled = false;
+    const t = setTimeout(async () => {
+      try {
+        const png = await engine.render(page, scale, edits);
+        if (cancelled) return;
+        const url = URL.createObjectURL(new Blob([png as BlobPart], { type: "image/png" }));
+        setState({ url, key });
+      } catch (e) {
+        console.error(e);
+      }
+    }, delay);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, scale, key, enabled]);
+  return state;
+}
+
+function PageRowImpl(p: Props) {
+  const { info, zoom, view } = p;
+  const rowRef = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    const el = rowRef.current;
+    if (!el) return;
+    const io = new IntersectionObserver(([e]) => setVisible(e.isIntersecting), { rootMargin: "900px 0px" });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (visible && !p.sources) p.ctx.requestSources(info.index);
+  }, [visible, p.sources, info.index, p.ctx]);
+
+  const scale = renderScale(zoom);
+  const original = useRender(info.index, scale, null, visible, 0);
+  const removals = p.sources ? buildRemovals(info.index, p.objects, p.sourceMap) : null;
+  const hasRemoval = !!removals && removals.removeText.length + removals.removeImages.length + removals.removeAll.length > 0;
+  const edited = useRender(info.index, scale, hasRemoval ? removals : null, visible && hasRemoval, 90);
+  const editedKey = hasRemoval ? JSON.stringify([removals!.removeText, removals!.removeImages, removals!.removeAll]) : "";
+  const editedUrl = hasRemoval ? edited?.url ?? original?.url : original?.url;
+  const stale = hasRemoval && edited?.key !== editedKey;
+
+  const w = info.width * zoom;
+  const h = info.height * zoom;
+  const changedCount = p.objects.filter((o) => isChanged(o, p.sourceMap)).length;
+
+  return (
+    <div className="page-row" ref={rowRef} data-page={info.index}>
+      <div className="page-label">
+        صفحة {info.index + 1}
+        {changedCount > 0 && <span className="badge">{changedCount} تعديل</span>}
+      </div>
+      <div className="page-pair" dir="rtl">
+        {view !== "edited" && (
+          <figure className="pane">
+            <figcaption>الأصلي</figcaption>
+            <OriginalPane {...p} url={original?.url} w={w} h={h} />
+          </figure>
+        )}
+        {view !== "original" && (
+          <figure className="pane">
+            <figcaption>بعد التعديل</figcaption>
+            <EditPane
+              {...p}
+              url={editedUrl}
+              originalUrl={original?.url}
+              stale={stale}
+              removals={removals}
+              w={w}
+              h={h}
+            />
+          </figure>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export const PageRow = memo(PageRowImpl);
+
+/* ------------------------------------------------------------------ */
+
+function rectStyle(r: Rect, zoom: number) {
+  return {
+    left: r[0] * zoom,
+    top: r[1] * zoom,
+    width: Math.max(1, (r[2] - r[0]) * zoom),
+    height: Math.max(1, (r[3] - r[1]) * zoom),
+  };
+}
+
+function OriginalPane(p: Props & { url?: string; w: number; h: number }) {
+  const { zoom, sources, objects, sourceMap } = p;
+  const changedSources = new Set(objects.filter((o) => isChanged(o, sourceMap)).map((o) => ("sourceId" in o ? o.sourceId : undefined)));
+  const selected = p.selectedId ? sourceMap.get(p.selectedId) ?? null : null;
+  const selectedObj = p.selectedId ? objects.find((o) => o.id === p.selectedId) : undefined;
+  return (
+    <div className="sheet" dir="ltr" style={{ width: p.w, height: p.h }}>
+      {p.url ? <img className="sheet-img" src={p.url} alt="" draggable={false} /> : <div className="sheet-loading" />}
+      {sources?.map((s) => (
+        <div
+          key={s.id}
+          className={"hit ro" + (changedSources.has(s.id) ? " changed" : "") + (p.hoverId === s.id ? " hover" : "")}
+          style={rectStyle(s.bbox, zoom)}
+          onMouseEnter={() => p.ctx.setHover(s.id)}
+          onMouseLeave={() => p.ctx.setHover(null)}
+          onClick={() => p.ctx.select(s.id)}
+        />
+      ))}
+      {selected && <div className="sel-ghost" style={rectStyle(selected.bbox, zoom)} />}
+      {!selected && selectedObj && <div className="sel-ghost new" style={rectStyle(objBounds(selectedObj), zoom)} />}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+
+type Drag =
+  | { mode: "move"; id: string; sx: number; sy: number; before: Obj[]; base: Obj; moved: boolean }
+  | { mode: "resize"; id: string; corner: string; sx: number; sy: number; before: Obj[]; base: Obj; free: boolean }
+  | { mode: "draw"; id: string; sx: number; sy: number; before: Obj[]; kind: "erase" | "shape" };
+
+function translate(o: Obj, dx: number, dy: number): Obj {
+  if (o.kind === "text") return { ...o, x: o.x + dx, baseline: o.baseline + dy };
+  return { ...o, rect: [o.rect[0] + dx, o.rect[1] + dy, o.rect[2] + dx, o.rect[3] + dy] };
+}
+
+function upsert(objs: Obj[], o: Obj): Obj[] {
+  const i = objs.findIndex((x) => x.id === o.id);
+  if (i < 0) return [...objs, o];
+  const next = objs.slice();
+  next[i] = o;
+  return next;
+}
+
+function EditPane(
+  p: Props & { url?: string; originalUrl?: string; stale: boolean; removals: PageEdits | null; w: number; h: number },
+) {
+  const { zoom, sources, objects, sourceMap, ctx, info } = p;
+  const rootRef = useRef<HTMLDivElement>(null);
+  const drag = useRef<Drag | null>(null);
+  // Pointer capture retargets dblclick to the sheet, so remember what was pressed.
+  const lastHitId = useRef<string | null>(null);
+  const byId = new Map(objects.map((o) => [o.id, o]));
+
+  const toPt = (e: { clientX: number; clientY: number }) => {
+    const r = rootRef.current!.getBoundingClientRect();
+    return [(e.clientX - r.left) / zoom, (e.clientY - r.top) / zoom] as const;
+  };
+  const objOf = (id: string): Obj | null => {
+    const o = byId.get(id);
+    if (o) return o;
+    const s = sourceMap.get(id);
+    return s ? fromSource(s) : null;
+  };
+
+  const onPointerDown = (e: RPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement;
+    if (target.closest(".text-editor")) return;
+    ctx.setActivePage(info.index);
+    const [x, y] = toPt(e);
+    const handle = target.closest<HTMLElement>("[data-handle]");
+    const hit = target.closest<HTMLElement>("[data-id]");
+    lastHitId.current = hit?.dataset.id ?? null;
+    const before = ctx.getObjects();
+
+    if (handle && p.selectedId) {
+      const base = objOf(p.selectedId);
+      if (!base) return;
+      drag.current = { mode: "resize", id: base.id, corner: handle.dataset.handle!, sx: x, sy: y, before, base, free: e.shiftKey };
+    } else if (hit && (p.tool === "select" || p.tool === "text")) {
+      const id = hit.dataset.id!;
+      const base = objOf(id);
+      if (!base) return;
+      if (p.tool === "text" && base.kind === "text") {
+        ctx.select(id);
+        ctx.startEditing(id);
+        ctx.setTool("select");
+        e.preventDefault();
+        return;
+      }
+      ctx.select(id);
+      drag.current = { mode: "move", id, sx: x, sy: y, before, base, moved: false };
+    } else if (p.tool === "text") {
+      const size = 14;
+      const o: TextObj = {
+        kind: "text",
+        id: newId("text"),
+        page: info.index,
+        x,
+        baseline: y + size * 0.8,
+        anchor: "left",
+        text: "",
+        size,
+        color: [0, 0, 0],
+        family: "sans",
+        bold: false,
+        italic: false,
+        opacity: 1,
+        lineHeight: 1.2,
+      };
+      ctx.update((objs) => [...objs, o], false);
+      ctx.select(o.id);
+      ctx.startEditing(o.id);
+      ctx.setTool("select");
+      e.preventDefault();
+      return;
+    } else if (p.tool === "erase" || p.tool === "shape") {
+      const id = newId(p.tool);
+      const o: Obj =
+        p.tool === "erase"
+          ? { kind: "erase", id, page: info.index, rect: [x, y, x, y], fill: null }
+          : { kind: "shape", id, page: info.index, rect: [x, y, x, y], fill: [1, 0.92, 0.23], opacity: 0.45 };
+      ctx.update((objs) => [...objs, o], false);
+      drag.current = { mode: "draw", id, sx: x, sy: y, before, kind: p.tool };
+    } else {
+      ctx.select(null);
+      return;
+    }
+    rootRef.current!.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  };
+
+  const onPointerMove = (e: RPointerEvent<HTMLDivElement>) => {
+    const d = drag.current;
+    if (!d) return;
+    const [x, y] = toPt(e);
+    const dx = x - d.sx;
+    const dy = y - d.sy;
+    if (d.mode === "move") {
+      if (!d.moved && Math.hypot(dx * zoom, dy * zoom) < 3) return;
+      d.moved = true;
+      ctx.update((objs) => upsert(objs, translate(d.base, dx, dy)), false);
+    } else if (d.mode === "draw") {
+      const r: Rect = [Math.min(d.sx, x), Math.min(d.sy, y), Math.max(d.sx, x), Math.max(d.sy, y)];
+      ctx.update((objs) => objs.map((o) => (o.id === d.id ? ({ ...o, rect: r } as Obj) : o)), false);
+    } else if (d.mode === "resize") {
+      ctx.update((objs) => upsert(objs, resized(d.base, d.corner, dx, dy, d.free || e.shiftKey)), false);
+    }
+  };
+
+  const onPointerUp = async (e: RPointerEvent<HTMLDivElement>) => {
+    const d = drag.current;
+    drag.current = null;
+    if (!d) return;
+    rootRef.current?.releasePointerCapture(e.pointerId);
+    if (d.mode === "move") {
+      if (d.moved) ctx.checkpoint(d.before);
+    } else if (d.mode === "resize") {
+      ctx.checkpoint(d.before);
+    } else if (d.mode === "draw") {
+      const o = ctx.getObjects().find((x) => x.id === d.id);
+      if (!o || o.kind === "text" || (o.rect[2] - o.rect[0]) * zoom < 4 || (o.rect[3] - o.rect[1]) * zoom < 4) {
+        ctx.update(() => d.before, false);
+        return;
+      }
+      if (o.kind === "erase" && p.originalUrl) {
+        try {
+          const fill = await sampleBackground(p.originalUrl, info.width, o.rect);
+          const nearWhite = fill.every((v) => v > 0.97);
+          ctx.update((objs) => objs.map((x) => (x.id === o.id ? { ...x, fill: nearWhite ? null : fill } : x)) as Obj[], false);
+        } catch {
+          /* keep blank */
+        }
+      }
+      ctx.checkpoint(d.before);
+      ctx.select(o.id);
+      if (d.kind === "shape") ctx.setTool("select");
+    }
+  };
+
+  const onDoubleClick = (e: React.MouseEvent) => {
+    const id = (e.target as HTMLElement).closest<HTMLElement>("[data-id]")?.dataset.id ?? lastHitId.current;
+    if (!id) return;
+    const o = objOf(id);
+    if (o?.kind === "text") ctx.startEditing(o.id);
+  };
+
+  // Items of the original that were not turned into objects yet.
+  const free = sources?.filter((s) => !byId.has(s.id)) ?? [];
+  const selected = p.selectedId ? objOf(p.selectedId) : null;
+  const selectedVisible = selected && !(("deleted" in selected) && selected.deleted) && selected.page === info.index;
+  const editing = p.editingId ? objOf(p.editingId) : null;
+
+  return (
+    <div
+      ref={rootRef}
+      className={`sheet editable tool-${p.tool}`}
+      dir="ltr"
+      style={{ width: p.w, height: p.h }}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerUp}
+      onDoubleClick={onDoubleClick}
+    >
+      {p.url ? <img className="sheet-img" src={p.url} alt="" draggable={false} /> : <div className="sheet-loading" />}
+      {p.stale &&
+        p.removals &&
+        [...p.removals.removeText, ...p.removals.removeImages, ...p.removals.removeAll].map((r, i) => (
+          <div key={"m" + i} className="mask" style={rectStyle(r, zoom)} />
+        ))}
+
+      {free.map((s) => (
+        <div
+          key={s.id}
+          data-id={s.id}
+          className={`hit ${s.kind}` + (p.hoverId === s.id ? " hover" : "")}
+          style={rectStyle(s.bbox, zoom)}
+          title={s.kind === "text" ? "انقر مرتين للتعديل" : "صورة: اسحب لتحريكها"}
+          onMouseEnter={() => ctx.setHover(s.id)}
+          onMouseLeave={() => ctx.setHover(null)}
+        />
+      ))}
+
+      {objects.map((o) => (
+        <ObjView
+          key={o.id}
+          o={o}
+          zoom={zoom}
+          changed={isChanged(o, sourceMap)}
+          hidden={o.id === p.editingId}
+          hover={p.hoverId === o.id}
+          ctx={ctx}
+        />
+      ))}
+
+      {selectedVisible && selected && <Selection o={selected} zoom={zoom} />}
+      {editing && editing.kind === "text" && editing.page === info.index && (
+        <TextEditor key={editing.id} o={editing} zoom={zoom} ctx={ctx} />
+      )}
+    </div>
+  );
+}
+
+function resized(base: Obj, corner: string, dx: number, dy: number, free: boolean): Obj {
+  const b = objBounds(base);
+  const west = corner.includes("w");
+  const north = corner.includes("n");
+  // The corner opposite to the handle stays fixed.
+  const fx = west ? b[2] : b[0];
+  const fy = north ? b[3] : b[1];
+  let nx = (west ? b[0] : b[2]) + dx;
+  let ny = (north ? b[1] : b[3]) + dy;
+  const bw = b[2] - b[0];
+  const bh = b[3] - b[1];
+  if (base.kind === "text" || (base.kind === "image" && !free)) {
+    const s = Math.max(0.1, Math.max(Math.abs(nx - fx) / Math.max(bw, 0.01), Math.abs(ny - fy) / Math.max(bh, 0.01)));
+    if (base.kind === "text") {
+      return {
+        ...base,
+        size: Math.max(2, base.size * s),
+        x: fx + (base.x - fx) * s,
+        baseline: fy + (base.baseline - fy) * s,
+      };
+    }
+    nx = fx + (west ? -1 : 1) * bw * s;
+    ny = fy + (north ? -1 : 1) * bh * s;
+  }
+  const r: Rect = [Math.min(fx, nx), Math.min(fy, ny), Math.max(fx, nx), Math.max(fy, ny)];
+  if (r[2] - r[0] < 2) r[2] = r[0] + 2;
+  if (r[3] - r[1] < 2) r[3] = r[1] + 2;
+  return { ...(base as Exclude<Obj, TextObj>), rect: r };
+}
+
+function Selection({ o, zoom }: { o: Obj; zoom: number }) {
+  const b = objBounds(o);
+  const s = rectStyle(b, zoom);
+  return (
+    <div className="selection" style={s}>
+      {["nw", "ne", "sw", "se"].map((c) => (
+        <span key={c} data-handle={c} className={`handle ${c}`} />
+      ))}
+    </div>
+  );
+}
+
+const ObjView = memo(function ObjView({
+  o,
+  zoom,
+  changed,
+  hidden,
+  hover,
+  ctx,
+}: {
+  o: Obj;
+  zoom: number;
+  changed: boolean;
+  hidden: boolean;
+  hover: boolean;
+  ctx: EditorCtx;
+}) {
+  const common = {
+    "data-id": o.id,
+    onMouseEnter: () => ctx.setHover(o.id),
+    onMouseLeave: () => ctx.setHover(null),
+  };
+  if ("deleted" in o && o.deleted) return null;
+  const cls = "obj" + (hover ? " hover" : "");
+  if (o.kind === "text") {
+    if (!changed) return <div {...common} className={"hit text" + (hover ? " hover" : "")} style={rectStyle(objBounds(o), zoom)} />;
+    return <TextView o={o} zoom={zoom} hidden={hidden} className={cls} common={common} />;
+  }
+  if (o.kind === "image") {
+    if (!changed) return <div {...common} className={"hit image" + (hover ? " hover" : "")} style={rectStyle(o.rect, zoom)} />;
+    return <ImageView o={o} zoom={zoom} className={cls} common={common} ctx={ctx} />;
+  }
+  if (o.kind === "erase") {
+    return (
+      <div
+        {...common}
+        className={cls + " erase"}
+        style={{ ...rectStyle(o.rect, zoom), background: o.fill ? `rgb(${o.fill.map((v) => v * 255).join(",")})` : "transparent" }}
+      />
+    );
+  }
+  return (
+    <div
+      {...common}
+      className={cls + " shape"}
+      style={{ ...rectStyle(o.rect, zoom), background: `rgb(${o.fill.map((v) => v * 255).join(",")})`, opacity: o.opacity }}
+    />
+  );
+});
+
+function TextView({
+  o,
+  zoom,
+  hidden,
+  className,
+  common,
+}: {
+  o: TextObj;
+  zoom: number;
+  hidden: boolean;
+  className: string;
+  common: Record<string, unknown>;
+}) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const layout = layoutText(o);
+  const pad = o.size * 0.15;
+  const r: Rect = [layout.bbox[0] - pad, layout.bbox[1] - pad, layout.bbox[2] + pad, layout.bbox[3] + pad];
+  const dpr = window.devicePixelRatio || 1;
+  const scale = zoom * dpr;
+  useLayoutEffect(() => {
+    const c = ref.current;
+    if (!c) return;
+    c.width = Math.ceil((r[2] - r[0]) * scale);
+    c.height = Math.ceil((r[3] - r[1]) * scale);
+    const g = c.getContext("2d")!;
+    g.clearRect(0, 0, c.width, c.height);
+    drawText(g, o, scale, r[0], r[1]);
+  });
+  return (
+    <canvas
+      ref={ref}
+      {...common}
+      className={className + " text-canvas"}
+      style={{ ...rectStyle(r, zoom), opacity: hidden ? 0 : o.opacity }}
+    />
+  );
+}
+
+function ImageView({
+  o,
+  zoom,
+  className,
+  common,
+  ctx,
+}: {
+  o: ImageObj;
+  zoom: number;
+  className: string;
+  common: Record<string, unknown>;
+  ctx: EditorCtx;
+}) {
+  const src = ctx.imageSrc(o);
+  useEffect(() => {
+    if (!src) ctx.ensureImage(o);
+  }, [src, o, ctx]);
+  return (
+    <div {...common} className={className + " image-obj"} style={{ ...rectStyle(o.rect, zoom), opacity: o.opacity }}>
+      {src ? <img src={src} alt="" draggable={false} /> : <div className="img-loading" />}
+    </div>
+  );
+}
+
+function TextEditor({ o, zoom, ctx }: { o: TextObj; zoom: number; ctx: EditorCtx }) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  // A brand-new box is inserted just before editing starts: undo should remove it entirely.
+  const before = useRef<Obj[]>(
+    !o.sourceId && !o.text ? ctx.getObjects().filter((x) => x.id !== o.id) : ctx.getObjects(),
+  );
+  const latest = useRef(o);
+  latest.current = o;
+  const layout = layoutText(o.text ? o : { ...o, text: " " });
+  const lh = o.size * o.lineHeight;
+  // Put the first baseline of the textarea where the text's baseline is.
+  const top = o.baseline - layout.ascent - (lh - layout.ascent - layout.descent) / 2;
+  const width = Math.max(layout.bbox[2] - layout.bbox[0], o.size * 2) + o.size * 1.5;
+  const left = o.anchor === "left" ? o.x : o.anchor === "right" ? o.x - width : o.x - width / 2;
+
+  useEffect(() => {
+    const t = ref.current!;
+    t.focus();
+    t.select();
+  }, []);
+
+  const finish = () => {
+    const cur = latest.current;
+    ctx.stopEditing();
+    if (!cur.text.trim()) {
+      if (cur.sourceId) ctx.update((objs) => upsert(objs, { ...cur, text: "", deleted: true }), false);
+      else {
+        // an empty new box: drop it, nothing to undo
+        ctx.update(() => before.current, false);
+        return;
+      }
+    }
+    ctx.checkpoint(before.current);
+  };
+
+  return (
+    <textarea
+      ref={ref}
+      className="text-editor"
+      dir="auto"
+      spellCheck={false}
+      value={o.text}
+      style={{
+        left: left * zoom,
+        top: top * zoom,
+        width: width * zoom,
+        height: (lh * Math.max(1, o.text.split("\n").length) + 2) * zoom,
+        font: cssFont(o, o.size * zoom),
+        lineHeight: `${lh * zoom}px`,
+        color: `rgb(${o.color.map((v) => v * 255).join(",")})`,
+        textAlign: o.anchor === "center" ? "center" : o.anchor,
+      }}
+      onChange={(e) => {
+        const text = e.target.value;
+        ctx.update((objs) => upsert(objs, { ...latest.current, text, deleted: false }), false);
+      }}
+      onBlur={finish}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === "Escape" || (e.key === "Enter" && (e.ctrlKey || e.metaKey))) {
+          e.preventDefault();
+          ref.current?.blur();
+        }
+      }}
+    />
+  );
+}
+
+export type { TextItem };
