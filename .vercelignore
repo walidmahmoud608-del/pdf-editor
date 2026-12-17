@@ -1,0 +1,9 @@
+# Upload only what the build needs (keeps .scratch, tests and local files off Vercel).
+/*
+!/src
+!/public
+!/index.html
+!/package.json
+!/package-lock.json
+!/tsconfig.json
+!/vite.config.ts
