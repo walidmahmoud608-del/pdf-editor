@@ -147,6 +147,9 @@ export default function App() {
             <Icon.Paste /> منسوخ: {clipboard.label}
           </span>
         )}
+        <a className="source-link" href="https://github.com/walidmahmoud608-del/pdf-editor" target="_blank" rel="noopener noreferrer" title="الكود المصدري (AGPL-3.0)">
+          الكود المصدري
+        </a>
       </header>
 
       {error && (

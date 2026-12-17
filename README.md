@@ -69,7 +69,7 @@ The build is a static site (no server needed) and can be hosted on any static ho
 - Copy area copies the original content of the page, not unsaved edits on it.
 - Rotated or vertical text is not editable line by line (erase area still works on it).
 
-## License note
+## License
 
-MuPDF (`mupdf` on npm) is AGPL-3.0. Using this tool internally is fine; if it is offered to the public as a
-service, its source code must be made available to users (or a commercial MuPDF licence obtained from Artifex).
+AGPL-3.0-or-later (see [LICENSE](LICENSE)), the licence of MuPDF (`mupdf` on npm), which this tool is built on.
+The hosted editor links to this repository, so everyone who uses it can get its source code.

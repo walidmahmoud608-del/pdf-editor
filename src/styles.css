@@ -904,3 +904,15 @@ code {
   opacity: 0.6;
   cursor: default;
 }
+
+.source-link {
+  margin-inline-start: auto;
+  color: var(--ink-3);
+  font-size: 12.5px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.source-link:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
