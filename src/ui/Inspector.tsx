@@ -2,7 +2,9 @@
 import { useRef, useState } from "react";
 import type { Anchor, FontFamily, SourceItem } from "../engine/types.ts";
 import { addDeviceFonts, allFonts, getFont, useFontsVersion, variantOf } from "../editor/fonts.ts";
-import { hexToRgb, isChanged, objBounds, rgbToHex, savesAsVectorText, type Obj, type TextObj } from "../editor/model.ts";
+import { hexToRgb, isChanged, objBounds, rgbToHex, savesAsVectorText, type Obj, type TextObj, type TextStyle } from "../editor/model.ts";
+import { baseStyle, editText, styleAt, styleRange } from "../editor/rich.ts";
+import type { TextSel } from "./PageRow.tsx";
 import { layoutText } from "../editor/text.ts";
 import { Icon } from "./icons.tsx";
 
@@ -22,6 +24,9 @@ interface Props {
   onCopy(): void;
   onPickStyle(o: TextObj): void;
   onError(msg: string): void;
+  /** The selected part of a text: styling applies to it alone. */
+  textSel: TextSel | null;
+  onTextSel(sel: TextSel | null): void;
 }
 
 export function Inspector(p: Props) {
@@ -104,17 +109,37 @@ function Properties(p: Props & { selected: Obj }) {
       const x = anchor === "left" ? b[0] : anchor === "right" ? b[2] : (b[0] + b[2]) / 2;
       set({ anchor, x });
     };
+    // A selected part of the text (on the page or in the box below) gets the styling; otherwise all of it.
+    const ts = p.textSel;
+    const range = ts && ts.id === o.id && ts.end > ts.start && (ts.start > 0 || ts.end < o.text.length) ? ts : null;
+    const cur: TextStyle = range ? styleAt(o, range.start) : baseStyle(o);
+    const setStyle = (patch: Partial<TextStyle>) =>
+      p.onChange(range ? styleRange(o, range.start, range.end, patch) : styleRange(o, 0, o.text.length, patch));
     return (
       <section className="panel">
         {header}
+        {range && (
+          <div className="range-note">
+            <span>
+              التنسيق على الجزء المحدد: <b dir="auto">«{o.text.slice(range.start, range.end)}»</b>
+            </span>
+            <button className="link-btn" onClick={() => p.onTextSel(null)}>
+              كل النص
+            </button>
+          </div>
+        )}
         <label className="field">
           <span>الكلام</span>
           <textarea
             dir="auto"
             rows={Math.min(6, Math.max(2, o.text.split("\n").length + 1))}
             value={o.text}
+            onSelect={(e) => {
+              const t = e.currentTarget;
+              p.onTextSel({ id: o.id, start: t.selectionStart, end: t.selectionEnd });
+            }}
             onFocus={() => (typingBefore.current = p.getObjects())}
-            onChange={(e) => set({ text: e.target.value, deleted: false }, false)}
+            onChange={(e) => p.onChange({ ...editText(o, e.target.value), deleted: false }, false)}
             onBlur={() => {
               if (typingBefore.current) p.checkpoint(typingBefore.current);
               typingBefore.current = null;
@@ -132,31 +157,31 @@ function Properties(p: Props & { selected: Obj }) {
               min={2}
               max={400}
               step={0.5}
-              value={Math.round(o.size * 10) / 10}
+              value={Math.round(cur.size * 10) / 10}
               onChange={(e) => {
                 const v = parseFloat(e.target.value);
-                if (v > 0) set({ size: v });
+                if (v > 0) setStyle({ size: v });
               }}
             />
           </label>
           <label className="field">
             <span>اللون</span>
-            <input type="color" value={rgbToHex(o.color)} onChange={(e) => set({ color: hexToRgb(e.target.value) })} />
+            <input type="color" value={rgbToHex(cur.color)} onChange={(e) => setStyle({ color: hexToRgb(e.target.value) })} />
           </label>
         </div>
-        <FontPicker o={o} set={set} onError={p.onError} />
+        <FontPicker o={{ ...o, ...cur }} set={setStyle} onError={p.onError} />
         <div className="toggles">
           <button
-            className={"toggle" + (o.bold ? " on" : "")}
-            title="عريض"
-            onClick={() => set({ bold: !o.bold, font: variantOf(o.font, !o.bold, o.italic) })}
+            className={"toggle" + (cur.bold ? " on" : "")}
+            title="عريض (Ctrl+B)"
+            onClick={() => setStyle({ bold: !cur.bold, font: variantOf(cur.font, !cur.bold, cur.italic) })}
           >
             <Icon.Bold />
           </button>
           <button
-            className={"toggle" + (o.italic ? " on" : "")}
-            title="مائل"
-            onClick={() => set({ italic: !o.italic, font: variantOf(o.font, o.bold, !o.italic) })}
+            className={"toggle" + (cur.italic ? " on" : "")}
+            title="مائل (Ctrl+I)"
+            onClick={() => setStyle({ italic: !cur.italic, font: variantOf(cur.font, cur.bold, !cur.italic) })}
           >
             <Icon.Italic />
           </button>
@@ -350,7 +375,7 @@ const GENERIC: { value: FontFamily; label: string }[] = [
   { value: "mono", label: "Mono (Courier)" },
 ];
 
-function FontPicker({ o, set, onError }: { o: TextObj; set: (patch: Partial<TextObj>) => void; onError: (m: string) => void }) {
+function FontPicker({ o, set, onError }: { o: TextObj; set: (patch: Partial<TextStyle>) => void; onError: (m: string) => void }) {
   useFontsVersion();
   const [loading, setLoading] = useState(false);
   const fonts = allFonts();

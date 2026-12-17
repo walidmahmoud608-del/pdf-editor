@@ -916,3 +916,38 @@ code {
   color: var(--accent);
   text-decoration: underline;
 }
+
+/* ---------- styling part of a text ---------- */
+.text-editor {
+  overflow: visible;
+  cursor: text;
+  width: max-content;
+}
+.text-editor::selection,
+.text-editor *::selection {
+  background: rgba(124, 58, 237, 0.28);
+}
+.text-range {
+  position: absolute;
+  background: rgba(124, 58, 237, 0.22);
+  outline: 1px solid rgba(124, 58, 237, 0.55);
+  pointer-events: none;
+  z-index: 3;
+}
+.range-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  background: var(--accent-50);
+  color: var(--accent);
+  font-size: 12.5px;
+}
+.range-note b {
+  color: var(--ink);
+  font-weight: 600;
+  unicode-bidi: plaintext;
+}

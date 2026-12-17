@@ -19,6 +19,8 @@ with the edited copy side by side. Files never leave the machine.
   font list), so a line continues in exactly the same typeface. Any letter can be typed: letters missing from the
   embedded subset come from the installed font of the same name. Fonts installed on the computer can be added too
   (Chrome / Edge).
+- **Style part of a text**: select a word or a line inside a text (on the page or in the side panel) and change
+  only its font, size, colour, bold or italic (`Ctrl+B` / `Ctrl+I` while typing). Each part is saved in its own font.
 - **Format brush**: pick a text's style (font, size, colour, bold, italic) and click other texts to apply it,
   in the same file or another one. New text continues in the last style used.
 - **Several PDFs at once** in tabs. `Ctrl+C` / `Ctrl+V` copies any text, image or shape from one file to another.

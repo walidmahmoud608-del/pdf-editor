@@ -16,6 +16,7 @@ import {
 } from "../engine/types.ts";
 import { getFont, STANDARD_14 } from "./fonts.ts";
 import { hasRtl, layoutText, rasterizeText } from "./text.ts";
+import { styleRuns } from "./rich.ts";
 
 export interface TextObj {
   kind: "text";
@@ -37,7 +38,15 @@ export interface TextObj {
   italic: boolean;
   opacity: number;
   lineHeight: number;
+  /** Ranges styled differently from the text's own style (see rich.ts). */
+  spans?: StyleSpan[];
   deleted?: boolean;
+}
+
+export interface StyleSpan {
+  start: number;
+  end: number;
+  style: TextStyle;
 }
 
 export interface ImageObj {
@@ -153,6 +162,7 @@ export function isChanged(o: Obj, sources: Map<string, SourceItem>): boolean {
       o.bold === b.bold &&
       o.italic === b.italic &&
       o.opacity === 1 &&
+      !o.spans?.length &&
       near(o.lineHeight, b.lineHeight)
     );
   }
@@ -186,7 +196,12 @@ export const styleOf = (o: TextObj): TextStyle => ({
   color: o.color,
 });
 
-export const applyStyle = (o: TextObj, s: TextStyle): TextObj => ({ ...o, ...s, deleted: false });
+/** Gives the whole text one style (drops styled ranges). */
+export const applyStyle = (o: TextObj, s: TextStyle): TextObj => {
+  const next: TextObj = { ...o, ...s, deleted: false };
+  delete next.spans;
+  return next;
+};
 
 /* ---------------- building the edits ---------------- */
 
@@ -205,42 +220,64 @@ export function buildRemovals(page: number, objs: Obj[], sources: Map<string, So
   return e;
 }
 
-/** Will this text be saved as real (selectable) text, or as a high-resolution picture? */
-export function savesAsVectorText(o: TextObj): "builtin" | "font" | "picture" {
-  const plain = isPlainAscii(o.text.replace(/\n/g, " ")) && !hasRtl(o.text);
+/** How one piece of text in one style is saved. */
+function runMode(text: string, st: TextStyle): "builtin" | "font" | "picture" {
+  const plain = isPlainAscii(text.replace(/\n/g, " ")) && !hasRtl(text);
   if (!plain) return "picture";
-  const f = getFont(o.font);
+  const f = getFont(st.font);
   if (!f) return "builtin";
   // A font the PDF names without embedding it: the standard ones are the built-in fonts;
   // any other is only on screen, so it is saved as a picture to keep its look.
   if (!f.embedded) return STANDARD_14.test(f.name) ? "builtin" : "picture";
   // The font file draws its own weight and slant; a synthesized bold/italic needs a picture.
-  if (f.bold !== o.bold || f.italic !== o.italic) return "picture";
+  if (f.bold !== st.bold || f.italic !== st.italic) return "picture";
   return "font";
 }
 
-async function textOp(o: TextObj): Promise<TextOp | { type: "image"; rect: Rect; data: Uint8Array; opacity: number }> {
-  const layout = layoutText(o);
-  const lines = layout.lines.map((l) => ({ x: l.left, baseline: l.baseline, text: l.text }));
-  const mode = savesAsVectorText(o);
-  const picture = async () => {
-    // Arabic and other scripts: drawn by the browser (correct shaping), embedded at high resolution.
-    const r = await rasterizeText(o, 5);
-    return { rect: r.rect, data: r.png };
-  };
-  if (mode === "builtin") {
-    return { type: "text", lines, size: o.size, color: o.color, opacity: o.opacity, font: { base14: base14For(o.family, o.bold, o.italic) } };
-  }
-  if (mode === "font") {
-    const f = getFont(o.font)!;
-    const files = await f.files();
-    if (files.length) {
-      // Real text in the same font when its file has every letter; otherwise the picture.
-      return { type: "text", lines, size: o.size, color: o.color, opacity: o.opacity, font: { name: f.name, files }, fallback: await picture() };
+/** Will this text be saved as real (selectable) text, or (partly) as a high-resolution picture? */
+export function savesAsVectorText(o: TextObj): "builtin" | "font" | "picture" {
+  const modes = styleRuns(o).map((r) => runMode(o.text.slice(r.start, r.end), r.style));
+  if (modes.includes("picture")) return "picture";
+  return modes.includes("font") ? "font" : "builtin";
+}
+
+type ImageOp = { type: "image"; rect: Rect; data: Uint8Array; opacity: number };
+
+/** One draw operation per piece of a line in one style. */
+async function textOps(o: TextObj): Promise<(TextOp | ImageOp)[]> {
+  const ops: (TextOp | ImageOp)[] = [];
+  for (const l of layoutText(o).lines) {
+    for (const seg of l.segs) {
+      if (!seg.text.trim()) continue;
+      const st = seg.style;
+      // The piece on its own, where it sits in the line.
+      const piece: TextObj = { ...o, ...st, text: seg.text, x: l.left + seg.x, baseline: l.baseline, anchor: "left" };
+      delete piece.spans;
+      const picture = async () => {
+        // Arabic and other scripts: drawn by the browser (correct shaping), embedded at high resolution.
+        const r = await rasterizeText(piece, 5);
+        return { rect: r.rect, data: r.png };
+      };
+      const lines = [{ x: piece.x, baseline: piece.baseline, text: seg.text }];
+      const mode = runMode(seg.text, st);
+      if (mode === "builtin") {
+        ops.push({ type: "text", lines, size: st.size, color: st.color, opacity: o.opacity, font: { base14: base14For(st.family, st.bold, st.italic) } });
+        continue;
+      }
+      if (mode === "font") {
+        const f = getFont(st.font)!;
+        const files = await f.files();
+        if (files.length) {
+          // Real text in the same font when its file has every letter; otherwise the picture.
+          ops.push({ type: "text", lines, size: st.size, color: st.color, opacity: o.opacity, font: { name: f.name, files }, fallback: await picture() });
+          continue;
+        }
+      }
+      const p = await picture();
+      ops.push({ type: "image", rect: p.rect, data: p.data, opacity: o.opacity });
     }
   }
-  const p = await picture();
-  return { type: "image", rect: p.rect, data: p.data, opacity: o.opacity };
+  return ops;
 }
 
 /** Removals and new content for one page, ready for export. */
@@ -262,7 +299,7 @@ export async function buildPageEdits(
       const data = o.data ?? (await loadImage(o));
       e.draw.push({ type: "image", rect: o.rect, data: data.slice(), opacity: o.opacity });
     } else if (o.kind === "text" && !o.deleted && o.text.trim()) {
-      e.draw.push(await textOp(o));
+      e.draw.push(...(await textOps(o)));
     }
   }
   return e;

@@ -13,8 +13,9 @@ import {
   type Obj,
   type TextObj,
 } from "../editor/model.ts";
-import { cssFont, drawText, layoutText } from "../editor/text.ts";
-import { ensureFont } from "../editor/fonts.ts";
+import { cssFont, drawText, layoutText, rangeRects } from "../editor/text.ts";
+import { ensureFont, variantOf } from "../editor/fonts.ts";
+import { baseStyle, editText, styleAt, styleKey, styleRange, styleRuns } from "../editor/rich.ts";
 import { sampleBackground } from "../editor/sample.ts";
 
 export type Tool = "select" | "text" | "erase" | "shape" | "brush" | "area";
@@ -40,6 +41,8 @@ export interface EditorCtx {
   copyArea(page: number, rect: Rect): void;
   /** A new text box in the current style. */
   newText(page: number, x: number, y: number, text: string): TextObj;
+  /** The selected part of a text being edited. */
+  setTextSel(sel: TextSel | null): void;
 }
 
 interface Props {
@@ -52,6 +55,7 @@ interface Props {
   objects: Obj[];
   selectedId: string | null;
   hoverId: string | null;
+  textSel: TextSel | null;
   editingId: string | null;
   /** Changes when fonts finish loading, so text is drawn again. */
   fontsVersion: number;
@@ -360,6 +364,8 @@ function EditPane(
   const selected = p.selectedId ? objOf(p.selectedId) : null;
   const selectedVisible = selected && !(("deleted" in selected) && selected.deleted) && selected.page === info.index;
   const editing = p.editingId ? objOf(p.editingId) : null;
+  const selTarget = p.textSel && p.textSel.end > p.textSel.start ? objOf(p.textSel.id) : null;
+  const textSelObj = selTarget?.kind === "text" && selTarget.page === info.index && !selTarget.deleted ? selTarget : null;
 
   return (
     <div
@@ -407,8 +413,11 @@ function EditPane(
 
       {selectedVisible && selected && <Selection o={selected} zoom={zoom} />}
       {area && <div className="area-sel" style={rectStyle(area, zoom)} />}
+      {!editing &&
+        textSelObj &&
+        rangeRects(textSelObj, p.textSel!.start, p.textSel!.end).map((r, i) => <div key={"r" + i} className="text-range" style={rectStyle(r, zoom)} />)}
       {editing && editing.kind === "text" && editing.page === info.index && (
-        <TextEditor key={editing.id} o={editing} zoom={zoom} ctx={ctx} />
+        <TextEditor key={editing.id} o={editing} zoom={zoom} ctx={ctx} pageWidth={info.width} />
       )}
     </div>
   );
@@ -577,26 +586,173 @@ function ImageView({
   );
 }
 
-function TextEditor({ o, zoom, ctx }: { o: TextObj; zoom: number; ctx: EditorCtx }) {
-  const ref = useRef<HTMLTextAreaElement>(null);
+/** A selected part of a text. It stays after the editor closes, so the side panel can style just that part. */
+export interface TextSel {
+  id: string;
+  start: number;
+  end: number;
+}
+
+/* ---- plain text and character offsets of the editable box ---- */
+
+function readText(n: Node): string {
+  let out = "";
+  const walk = (p: Node) => {
+    for (const c of p.childNodes) {
+      if (c.nodeType === Node.TEXT_NODE) out += c.nodeValue ?? "";
+      else if (c.nodeName === "BR") {
+        if (!(c as HTMLElement).dataset?.end) out += "\n";
+      } else {
+        if ((c.nodeName === "DIV" || c.nodeName === "P") && out && !out.endsWith("\n")) out += "\n";
+        walk(c);
+      }
+    }
+  };
+  walk(n);
+  return out;
+}
+
+function offsetOf(el: HTMLElement, node: Node, off: number): number {
+  const r = document.createRange();
+  r.setStart(el, 0);
+  r.setEnd(node, off);
+  return readText(r.cloneContents()).length;
+}
+
+function getOffsets(el: HTMLElement): [number, number] | null {
+  const sel = document.getSelection();
+  if (!sel || !sel.rangeCount) return null;
+  const r = sel.getRangeAt(0);
+  if (!el.contains(r.startContainer) || !el.contains(r.endContainer)) return null;
+  return [offsetOf(el, r.startContainer, r.startOffset), offsetOf(el, r.endContainer, r.endOffset)];
+}
+
+function pointAt(el: HTMLElement, index: number): [Node, number] {
+  let acc = 0;
+  let found: [Node, number] | null = null;
+  const walk = (p: Node) => {
+    for (const c of [...p.childNodes]) {
+      if (found) return;
+      if (c.nodeType === Node.TEXT_NODE) {
+        const len = c.nodeValue?.length ?? 0;
+        if (index <= acc + len) {
+          found = [c, index - acc];
+          return;
+        }
+        acc += len;
+      } else if (c.nodeName === "BR") {
+        if ((c as HTMLElement).dataset.end) continue;
+        if (index === acc) {
+          found = [p, [...p.childNodes].indexOf(c)];
+          return;
+        }
+        acc += 1;
+      } else walk(c);
+    }
+  };
+  walk(el);
+  return found ?? [el, el.childNodes.length];
+}
+
+function setOffsets(el: HTMLElement, start: number, end: number) {
+  const sel = document.getSelection();
+  if (!sel) return;
+  const r = document.createRange();
+  r.setStart(...pointAt(el, start));
+  r.setEnd(...pointAt(el, end));
+  sel.removeAllRanges();
+  sel.addRange(r);
+}
+
+/** Fills the box with one span per style run, so mixed styles show while typing. */
+function fill(el: HTMLElement, o: TextObj, zoom: number) {
+  el.replaceChildren();
+  for (const r of styleRuns(o)) {
+    const sp = document.createElement("span");
+    sp.textContent = o.text.slice(r.start, r.end);
+    sp.style.font = cssFont(r.style, r.style.size * zoom);
+    sp.style.lineHeight = String(o.lineHeight);
+    sp.style.color = `rgb(${r.style.color.map((v) => Math.round(v * 255)).join(",")})`;
+    el.append(sp);
+  }
+  // Keeps an empty last line visible (and gives an empty box its height).
+  if (!o.text || o.text.endsWith("\n")) {
+    const br = document.createElement("br");
+    br.dataset.end = "1";
+    el.append(br);
+  }
+}
+
+function TextEditor({ o, zoom, ctx, pageWidth }: { o: TextObj; zoom: number; ctx: EditorCtx; pageWidth: number }) {
+  const ref = useRef<HTMLDivElement>(null);
   // A brand-new box is inserted just before editing starts: undo should remove it entirely.
   const before = useRef<Obj[]>(
     !o.sourceId && !o.text ? ctx.getObjects().filter((x) => x.id !== o.id) : ctx.getObjects(),
   );
   const latest = useRef(o);
   latest.current = o;
-  const layout = layoutText(o.text ? o : { ...o, text: " " });
-  const lh = o.size * o.lineHeight;
-  // Put the first baseline of the textarea where the text's baseline is.
-  const top = o.baseline - layout.ascent - (lh - layout.ascent - layout.descent) / 2;
-  const width = Math.max(layout.bbox[2] - layout.bbox[0], o.size * 2) + o.size * 1.5;
-  const left = o.anchor === "left" ? o.x : o.anchor === "right" ? o.x - width : o.x - width / 2;
+  const fromInput = useRef(false);
+  const rendered = useRef("");
+  const pendingSel = useRef<[number, number] | null>(null);
 
+  // Put the first baseline of the box where the text's baseline is.
+  const plain = layoutText({ ...o, text: "x", spans: undefined });
+  const lh = o.size * o.lineHeight;
+  const top = o.baseline - plain.ascent - (lh - plain.ascent - plain.descent) / 2;
+  const renderKey = JSON.stringify([o.spans ?? [], styleKey(baseStyle(o)), zoom, o.lineHeight]);
+
+  useLayoutEffect(() => {
+    const el = ref.current!;
+    if (fromInput.current && !pendingSel.current) {
+      // The browser already shows what was typed; redrawing would lose the caret.
+      fromInput.current = false;
+      rendered.current = renderKey;
+      return;
+    }
+    fromInput.current = false;
+    if (!pendingSel.current && rendered.current === renderKey && readText(el) === latest.current.text) return;
+    const first = !rendered.current;
+    const sel = pendingSel.current ?? (first ? [0, latest.current.text.length] : getOffsets(el));
+    pendingSel.current = null;
+    fill(el, latest.current, zoom);
+    rendered.current = renderKey;
+    if (first) el.focus();
+    if (sel) setOffsets(el, sel[0], sel[1]);
+  });
+
+  // Remember the selected characters, for the side panel.
   useEffect(() => {
-    const t = ref.current!;
-    t.focus();
-    t.select();
-  }, []);
+    const onSel = () => {
+      const el = ref.current;
+      if (!el) return;
+      const r = getOffsets(el);
+      if (r) ctx.setTextSel({ id: latest.current.id, start: Math.min(...r), end: Math.max(...r) });
+    };
+    document.addEventListener("selectionchange", onSel);
+    return () => document.removeEventListener("selectionchange", onSel);
+  }, [ctx]);
+
+  const put = (next: TextObj) => ctx.update((objs) => upsert(objs, { ...next, deleted: false }), false);
+
+  const replaceSelection = (str: string) => {
+    const el = ref.current!;
+    const cur = latest.current;
+    const [s, e] = getOffsets(el) ?? [cur.text.length, cur.text.length];
+    pendingSel.current = [s + str.length, s + str.length];
+    put(editText(cur, cur.text.slice(0, s) + str + cur.text.slice(e)));
+  };
+
+  const toggle = (which: "bold" | "italic") => {
+    const el = ref.current!;
+    const cur = latest.current;
+    const r = getOffsets(el);
+    if (!r || r[0] === r[1]) return;
+    const st = styleAt(cur, r[0]);
+    const bold = which === "bold" ? !st.bold : st.bold;
+    const italic = which === "italic" ? !st.italic : st.italic;
+    pendingSel.current = r;
+    put(styleRange(cur, r[0], r[1], { bold, italic, font: variantOf(st.font, bold, italic) }));
+  };
 
   const finish = () => {
     const cur = latest.current;
@@ -612,33 +768,52 @@ function TextEditor({ o, zoom, ctx }: { o: TextObj; zoom: number; ctx: EditorCtx
     ctx.checkpoint(before.current);
   };
 
+  const pos: React.CSSProperties =
+    o.anchor === "left"
+      ? { left: o.x * zoom }
+      : o.anchor === "right"
+        ? { right: (pageWidth - o.x) * zoom, textAlign: "right" }
+        : { left: o.x * zoom, transform: "translateX(-50%)", textAlign: "center" };
+
   return (
-    <textarea
+    <div
       ref={ref}
       className="text-editor"
+      contentEditable="plaintext-only"
+      suppressContentEditableWarning
       dir="auto"
       spellCheck={false}
-      value={o.text}
       style={{
-        left: left * zoom,
+        ...pos,
         top: top * zoom,
-        width: width * zoom,
-        height: (lh * Math.max(1, o.text.split("\n").length) + 2) * zoom,
+        minWidth: o.size * zoom,
         font: cssFont(o, o.size * zoom),
-        lineHeight: `${lh * zoom}px`,
+        lineHeight: String(o.lineHeight),
         color: `rgb(${o.color.map((v) => v * 255).join(",")})`,
-        textAlign: o.anchor === "center" ? "center" : o.anchor,
       }}
-      onChange={(e) => {
-        const text = e.target.value;
-        ctx.update((objs) => upsert(objs, { ...latest.current, text, deleted: false }), false);
+      onInput={() => {
+        fromInput.current = true;
+        put(editText(latest.current, readText(ref.current!)));
       }}
+      onPaste={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        replaceSelection((e.clipboardData.getData("text/plain") ?? "").replace(/\r/g, ""));
+      }}
+      onDrop={(e) => e.preventDefault()}
       onBlur={finish}
       onKeyDown={(e) => {
         e.stopPropagation();
-        if (e.key === "Escape" || (e.key === "Enter" && (e.ctrlKey || e.metaKey))) {
+        const mod = e.ctrlKey || e.metaKey;
+        if (e.key === "Escape" || (e.key === "Enter" && mod)) {
           e.preventDefault();
           ref.current?.blur();
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          replaceSelection("\n");
+        } else if (mod && (e.key.toLowerCase() === "b" || e.key.toLowerCase() === "i")) {
+          e.preventDefault();
+          toggle(e.key.toLowerCase() === "b" ? "bold" : "italic");
         }
       }}
     />

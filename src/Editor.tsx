@@ -21,7 +21,8 @@ import {
 } from "./editor/model.ts";
 import { Icon } from "./ui/icons.tsx";
 import { Inspector } from "./ui/Inspector.tsx";
-import { PageRow, type EditorCtx, type Tool, type ViewMode } from "./ui/PageRow.tsx";
+import { PageRow, type EditorCtx, type TextSel, type Tool, type ViewMode } from "./ui/PageRow.tsx";
+import { styleRange } from "./editor/rich.ts";
 
 export interface ClipItem {
   obj: Obj;
@@ -91,6 +92,10 @@ export default function Editor({ docId, title, file, active, shared, handle }: P
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [hoverId, setHoverId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
+  // The selected part of a text (from the on-page editor); the side panel styles just that part.
+  const [textSel, setTextSel] = useState<TextSel | null>(null);
+  const textSelRef = useRef(textSel);
+  textSelRef.current = textSel;
   const [tool, setTool] = useState<Tool>("select");
   const [view, setView] = useState<ViewMode>("split");
   const [zoom, setZoom] = useState(1);
@@ -228,6 +233,7 @@ export default function Editor({ docId, title, file, active, shared, handle }: P
     (id: string | null) => {
       setSelectedId(id);
       if (id === null) setEditingId(null);
+      if (id !== textSelRef.current?.id) setTextSel(null);
       const o = id ? objOf(id) : null;
       if (o?.kind === "text") sharedRef.current.setLastStyle(styleOf(o));
     },
@@ -246,7 +252,9 @@ export default function Editor({ docId, title, file, active, shared, handle }: P
         sharedRef.current.onToast("تم أخذ التنسيق — اضغط على أي نص لتطبيقه");
         return;
       }
-      putObj(applyStyle(o, b.style));
+      // A selected part of this text gets the style; otherwise the whole text.
+      const ts = textSelRef.current;
+      putObj(ts && ts.id === o.id && ts.end > ts.start ? styleRange(o, ts.start, ts.end, b.style) : applyStyle(o, b.style));
       setSelectedId(o.id);
     },
     [objOf, putObj],
@@ -446,6 +454,7 @@ export default function Editor({ docId, title, file, active, shared, handle }: P
       brushClick,
       copyArea,
       newText: newTextAt,
+      setTextSel,
     }),
     // history functions are stable
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -512,6 +521,7 @@ export default function Editor({ docId, title, file, active, shared, handle }: P
         }, 60);
       } else if (e.key === "Escape") {
         setSelectedId(null);
+        setTextSel(null);
         setTool("select");
         sharedRef.current.setBrush({ on: false, style: null });
       } else if (!selectedId || mod) {
@@ -757,6 +767,7 @@ export default function Editor({ docId, title, file, active, shared, handle }: P
                 objects={objects.filter((o) => o.page === pg.index)}
                 selectedId={selectedId}
                 hoverId={hoverId}
+                textSel={textSel}
                 editingId={editingId}
                 fontsVersion={fontsVersion}
                 ctx={ctx}
@@ -786,6 +797,8 @@ export default function Editor({ docId, title, file, active, shared, handle }: P
               goToPage(page, o ? objBounds(o)[1] : undefined);
             }}
             onEditText={(id) => setEditingId(id)}
+            textSel={textSel}
+            onTextSel={setTextSel}
           />
         </div>
       )}
